@@ -1,0 +1,70 @@
+#include "launch.h"
+#include "guest.h"
+#include "../include/credentials.h"
+#include <l4/re/env>
+
+namespace Capcomp {
+namespace {
+// Launcher は1つの子 Task に1件だけ発行する。同じ Task の別プロセスには適用しない。
+struct Pending_launch {
+    uint32_t pid;
+    unsigned uid;
+    bool gid_set;
+};
+std::optional<Pending_launch> pending;
+}
+
+std::optional<unsigned> assigned_uid(Process_state const &process)
+{
+    if (pending && pending->pid == process.pid) return pending->uid;
+    return std::nullopt;
+}
+
+void configure_identity(Thread_state &thread, bool child)
+{
+    auto issuer = L4Re::Env::env()->get_cap<Launcher>("launcher");
+    if (!issuer.is_valid()) return;
+    auto &process = *thread.process;
+    if (child) {
+        unsigned uid = android_setup().settings >> Uid_shift;
+        pending = Pending_launch{process.pid, uid, false};
+        return;
+    }
+    unsigned uid;
+    if (issuer->self(process.pid, uid) < 0) fail("Cannot obtain launch identity");
+    thread.tid = process.pid;
+    process.parent_pid = process.pid == 1 ? 0 : 1;
+    process.identity.uid = process.identity.gid = {uid, uid, uid};
+}
+
+long android_set_ids(Thread_state &thread, Registers &r)
+{
+    auto &process = *thread.process;
+    if (!assigned_uid(process)) return identity_call(thread, r);
+
+    // 予約済みの子は setresgid → setresuid の順に3つのIDを一度に確定する。
+    bool group = !pending->gid_set;
+    unsigned id = r.rdi;
+    if (r.rax != (group ? 119U : 117U) || id == UINT32_MAX
+        || id != unsigned(r.rsi) || id != unsigned(r.rdx) || (!group && id != pending->uid)
+        || process.identity.uid.effective) return -EPERM;
+
+    Id_change change;
+    long error = prepare_id_change(process.identity, r, change);
+    if (error < 0) return error;
+    App_name app{};
+    auto issuer = L4Re::Env::env()->get_cap<Launcher>("launcher");
+    if (!issuer.is_valid() || issuer->specialize(group, id, app) < 0) return -EPERM;
+
+    // 発行元の状態が進んだ後に、失敗し得るID検査を残さない。
+    commit_id_change(thread, change);
+    if (group)
+        pending->gid_set = true;
+    else {
+        pending.reset();
+        if (app.text[0] && !app.text[sizeof(app.text) - 1])
+            init_app_dirs(*thread.filesystem, app.text, id);
+    }
+    return 0;
+}
+}

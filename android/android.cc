@@ -1,0 +1,64 @@
+#include "android.h"
+#include "bpf.h"
+#include "cgroup.h"
+#include "launch.h"
+#include "properties.h"
+#include "ram_files.h"
+#include <l4/re/env>
+
+extern "C" { void *__dso_handle = &__dso_handle; }
+
+namespace Capcomp {
+static void initialize(Thread_state &thread, Environment *environment)
+{
+    auto &fs = *thread.filesystem;
+    fs.root->privileged_xattr = "security.selinux";
+    init_ram_files(fs, "data", "data.dirs");
+    configure_launcher(thread, environment);
+    if (L4Re::Env::env()->get_cap<void>("xtables").is_valid()) {
+        auto &caps = android_setup().inherited;
+        caps.push_back({"xtables", L4_CAP_FPAGE_RW});
+        caps.push_back({"pins", L4_CAP_FPAGE_R});
+        caps.push_back({"bpf_programs", L4_CAP_FPAGE_R});
+    }
+    if (environment || L4Re::Env::env()->get_cap<void>("prop_update").is_valid())
+        initialize_properties(*fs.root);
+    initialize_sockets(thread, environment);
+    if (environment && compact_android_log) android_setup().settings |= Compact_log;
+}
+
+Guest_setup &android_setup()
+{
+    static Guest_setup setup{initialize, {
+        {"android_log", L4_CAP_FPAGE_R},
+        {"prop_changed", L4_CAP_FPAGE_RS},
+        {"lmkd_sockets", L4_CAP_FPAGE_RS},
+    }, launcher_option};
+    return setup;
+}
+
+__attribute__((constructor)) static void load_android()
+{
+    android_setup().restore_file = restore_map;
+    android_setup().stat = network_stat;
+    android_setup().proc_text = cgroup_membership;
+    register_setup(android_setup());
+    register_syscall(41, android_socket);
+    register_syscall(321, [](Thread_state &thread, Registers &r) { return bpf_call(thread, r); });
+    register_syscall(72, bpf_fcntl);
+    register_syscall(191, network_xattr);
+    register_syscall(192, network_xattr);
+    for (auto number : {82, 83, 84, 87, 90, 92, 258, 260, 263, 264, 268, 316})
+        register_syscall(number, network_change);
+    for (auto number : {56, 57, 58}) register_syscall(number, android_clone);
+    for (auto number : {105, 106, 113, 114, 117, 119}) register_syscall(number, android_set_ids);
+    register_syscall(88, android_mount);   // symlink
+    register_syscall(266, android_mount);  // symlinkat
+    register_syscall(2, android_open);     // open
+    register_syscall(257, android_open);   // openat
+    register_syscall(42, android_connect);
+    register_syscall(137, android_statfs);
+    register_syscall(272, android_mount);  // unshare
+    register_syscall(165, android_mount);  // mount
+}
+}

@@ -1,0 +1,13 @@
+.PHONY: all check launcher
+all: launcher
+	bash tools/build.sh
+launcher:
+	bash tools/launcher.sh
+check: all
+	bash tools/check.sh
+
+.PHONY: network check-network
+network: launcher
+	bash tools/network.sh
+check-network: all network
+	bash tools/check-network.sh

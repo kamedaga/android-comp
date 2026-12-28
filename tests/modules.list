@@ -1,0 +1,53 @@
+modaddr 0x01100000
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+
+entry capcomp_binder
+roottask moe rom/binder.cfg
+module l4re
+module ned
+module binder.cfg
+module delegation.lua
+module launcher.lua
+module files.lua
+module policy.lua
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module[nostrip] binder-comp.so
+module binder-linux
+
+entry capcomp_android
+roottask moe rom/android.cfg
+module l4re
+module ned
+module android.cfg
+module cases.lua
+module launcher.lua
+module files.lua
+module policy.lua
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module[nostrip] android-comp.so
+module[nostrip] binder-comp.so
+module android-linux
+module android-test-launcher
+module access.rules
+module build.prop
+module data.dirs
+module app.dirs
+
+entry capcomp_launcher
+roottask moe rom/launcher.cfg
+module l4re
+module ned
+module launcher.cfg
+module android-launcher
+module spawn.lua
+module launcher.lua
+module files.lua
+module policy.lua
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module[nostrip] android-comp.so
+module launcher-linux
+module build.prop

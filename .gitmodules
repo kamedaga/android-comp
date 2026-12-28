@@ -1,0 +1,3 @@
+[submodule "capcomp"]
+	path = capcomp
+	url = https://github.com/kamedaga/capcomp.git

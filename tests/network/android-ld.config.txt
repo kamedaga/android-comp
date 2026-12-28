@@ -1,0 +1,5 @@
+dir.system = /system/bin
+dir.system = /apex/com.android.tethering/bin
+[system]
+namespace.default.visible = true
+namespace.default.search.paths = /system/${LIB}:/apex/com.android.runtime/${LIB}/bionic

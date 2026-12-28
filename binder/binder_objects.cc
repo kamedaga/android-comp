@@ -1,0 +1,383 @@
+#include "binder_objects.h"
+#include <l4/re/env>
+#include <algorithm>
+#include <cerrno>
+
+namespace Capcomp {
+namespace {
+constexpr uint64_t Node_base = 0x424e4f4400000000ULL;
+uint64_t next_node = Node_base;
+constexpr size_t Max_handles = 1024;
+
+constexpr uint32_t Br_increfs = 0x80107207, Br_acquire = 0x80107208;
+constexpr uint32_t Br_release = 0x80107209, Br_decrefs = 0x8010720a;
+
+bool cap_alive(L4::Cap<void> cap)
+{
+    return cap.is_valid() && l4_error(L4Re::Env::env()->task()->cap_valid(cap)) > 0;
+}
+
+bool same_gate(L4::Cap<L4::Ipc_gate> first, L4::Cap<L4::Ipc_gate> second)
+{
+    return l4_error(L4Re::Env::env()->task()->cap_equal(first, second)) > 0;
+}
+
+long create_gate(Binder_node::Gate &gate, L4::Cap<L4::Thread> receiver, uint64_t label)
+{
+    if (cap_alive(gate.cap.get()))
+        return 0;
+    gate.cap = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
+    gate.published = false;
+    if (!gate.cap.is_valid())
+        return -ENOMEM;
+    auto factory = L4Re::Env::env()->factory();
+    long result = l4_error(factory->create_gate(gate.cap.get(), receiver, label));
+    if (result >= 0)
+        // 所有側のgate参照をカウントから除外し、最後の受領側capの解放をkernelに検出させる。
+        result = l4_error(gate.cap->dec_refcnt(1));
+    if (result < 0) {
+        gate.cap.reset();
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+long initialize_deletion_irq(Binder_objects &objects)
+{
+    if (objects.deletion_irq.is_valid())
+        return 0;
+    auto irq = L4Re::Util::make_unique_del_cap<L4::Irq>();
+    if (!irq.is_valid())
+        return -ENOMEM;
+    auto factory = L4Re::Env::env()->factory();
+    if (l4_error(factory->create(irq.get())) < 0
+        || l4_error(irq->bind_thread(L4::Ipc::make_cap(objects.receiver, L4_CAP_FPAGE_RS), Binder_delete_label)) < 0
+        || l4_error(objects.receiver->register_del_irq(irq.get())) < 0
+        || l4_ipc_error(irq->unmask(), l4_utcb()))
+        return -EIO;
+    objects.deletion_irq = std::move(irq);
+    return 0;
+}
+
+void append_event(std::vector<unsigned char> &returned, uint32_t command, Binder_node const &node)
+{
+    auto append = [&](auto value) {
+        auto bytes = reinterpret_cast<unsigned char const *>(&value);
+        returned.insert(returned.end(), bytes, bytes + sizeof(value));
+    };
+    append(command);
+    append(node.pointer);
+    append(node.cookie);
+}
+
+bool gate_referenced(Binder_node::Gate &gate)
+{
+    if (!cap_alive(gate.cap.get())) {
+        gate.cap.reset();
+        gate.published = false;
+        return false;
+    }
+    if (!gate.published) {
+        // 転送に失敗した未公開gateも、所有側の参照数を除いた実測値から回収できる。
+        if (l4_error(gate.cap->dec_refcnt(0)) < 0 || l4_mword_t(l4_utcb_mr()->mr[0]) <= 0) {
+            gate.cap.reset();
+            return false;
+        }
+        gate.published = true;
+    }
+    return true;
+}
+
+L4Re::Util::Unique_cap<L4::Ipc_gate> take_gate(Binder_objects &objects, size_t index)
+{
+    return L4Re::Util::Unique_cap<L4::Ipc_gate>(L4::Cap<L4::Ipc_gate>(objects.slots[index].release().cap()));
+}
+}
+
+void Binder_ref::collect()
+{
+    if (!has_strong())
+        strong_gate.reset();
+    if (!has_weak()) {
+        weak_gate.reset();
+        owner = 0;
+    }
+}
+
+Binder_ref *Binder_objects::reference(uint32_t handle)
+{
+    if (!handle || handle > refs.size() || !refs[handle - 1].has_weak())
+        return nullptr;
+    return &refs[handle - 1];
+}
+
+Binder_node *Binder_objects::node_at(uint64_t label)
+{
+    for (auto &node : nodes)
+        if (node.label == label)
+            return &node;
+    return nullptr;
+}
+
+long Binder_objects::change_ref(uint32_t handle, bool strong, bool increment)
+{
+    auto ref = reference(handle);
+    if (!ref || (strong && !ref->has_strong()))
+        return -EINVAL;
+    auto &count = strong ? ref->strong : ref->weak;
+    if (increment) {
+        if (count == UINT32_MAX)
+            return -EOVERFLOW;
+        ++count;
+    } else {
+        if (!count)
+            return -EINVAL;
+        --count;
+        ref->collect();
+    }
+    return 0;
+}
+
+long Binder_objects::acknowledge(uint64_t pointer, uint64_t cookie, bool strong)
+{
+    for (auto &node : nodes)
+        if (node.pointer == pointer && node.cookie == cookie) {
+            auto &pending = strong ? node.strong_pending : node.weak_pending;
+            if (!pending)
+                return -EINVAL;
+            pending = false;
+            return 0;
+        }
+    return -EINVAL;
+}
+
+long Binder_objects::export_object(Binder_flat_object &object, std::vector<L4::Cap<L4::Ipc_gate>> &caps,
+                                   std::vector<Binder_holds::Reference> &local)
+{
+    bool strong = object.type == Binder_local || object.type == Binder_remote;
+    if (object.type == Binder_local || object.type == Binder_weak_local) {
+        if (!owner || !receiver.is_valid())
+            return -EOPNOTSUPP;
+        long result = initialize_deletion_irq(*this);
+        if (result < 0)
+            return result;
+        auto found = std::find_if(nodes.begin(), nodes.end(), [&](auto const &node) {
+            return node.pointer == object.pointer;
+        });
+        if (found == nodes.end()) {
+            if (nodes.size() >= Max_handles || next_node > UINT64_MAX - 8)
+                return -ENOSPC;
+            nodes.push_back({next_node, object.pointer, object.cookie, {}, {}});
+            next_node += 8;
+            found = nodes.end() - 1;
+            found->flags = object.flags;
+        } else if (found->cookie != object.cookie)
+            return -EINVAL;
+        // weak gateはnodeの存在、strong gateはtransactionの呼出権限を表す。
+        result = create_gate(found->weak, receiver, found->label + 4);
+        if (result >= 0 && strong)
+            result = create_gate(found->strong, receiver, found->label);
+        if (result < 0)
+            return result;
+        caps.push_back(found->weak.cap.get());
+        if (strong)
+            caps.push_back(found->strong.cap.get());
+        local.push_back({found->label, strong});
+        object.pointer = owner;
+    } else if (object.type == Binder_remote || object.type == Binder_weak_remote) {
+        if (object.pointer > UINT32_MAX)
+            return -EINVAL;
+        auto ref = reference(uint32_t(object.pointer));
+        if (!ref || (strong && !ref->has_strong()))
+            return -EINVAL;
+        caps.push_back(ref->weak_gate.get());
+        if (strong)
+            caps.push_back(ref->strong_gate.get());
+        object.pointer = ref->owner;
+    } else
+        return -EOPNOTSUPP;
+    // 通信形式ではpointerを配送先の資格情報を選ぶためのowner番号として扱う。
+    object.type = strong ? Binder_remote : Binder_weak_remote;
+    object.cookie = 0;
+    return 0;
+}
+
+long Binder_objects::import_object(Binder_flat_object &object, l4_umword_t const *items, size_t &index, size_t count)
+{
+    if (object.type == Binder_local) {
+        // 送信者の示す番号やポインタは使わず、カーネルが返した自Taskのgateを照合する。
+        if (index >= count || object.pointer || object.cookie) return -EINVAL;
+        L4::Ipc::Snd_fpage item(items[2 * index], items[2 * index + 1]);
+        ++index;
+        auto node = item.id_received() ? node_at(item.data() & ~3ULL) : nullptr;
+        if (!node) return -EINVAL;
+        ++node->buffer_strong;
+        incoming.nodes.push_back({node->label, true});
+        object.pointer = node->pointer;
+        object.cookie = node->cookie;
+        return 0;
+    }
+    bool strong = object.type == Binder_remote;
+    if ((!strong && object.type != Binder_weak_remote) || !object.pointer || object.pointer > UINT32_MAX
+        || object.cookie || index + (strong ? 2 : 1) > count)
+        return -EINVAL;
+    L4::Ipc::Snd_fpage weak(items[2 * index], items[2 * index + 1]);
+    size_t weak_index = index++;
+    L4::Ipc::Snd_fpage strong_item;
+    size_t strong_index = index;
+    if (strong) {
+        strong_item = L4::Ipc::Snd_fpage(items[2 * index], items[2 * index + 1]);
+        ++index;
+    }
+    if (weak.id_received()) {
+        uint64_t label = weak.data() & ~3ULL;
+        auto node = label >= Node_base + 4 ? node_at(label - 4) : nullptr;
+        if (!node || object.pointer != owner || (strong && (!strong_item.id_received()
+            || (strong_item.data() & ~3ULL) != node->label)))
+            return -EINVAL;
+        if (strong)
+            ++node->buffer_strong;
+        else
+            ++node->buffer_weak;
+        incoming.nodes.push_back({node->label, strong});
+        object.type = strong ? Binder_local : Binder_weak_local;
+        object.pointer = node->pointer;
+        object.cookie = node->cookie;
+        return 0;
+    }
+    if (!weak.cap_received() || (strong && !strong_item.cap_received()))
+        return -EINVAL;
+
+    auto weak_gate = take_gate(*this, weak_index);
+    auto strong_gate = strong ? take_gate(*this, strong_index) : L4Re::Util::Unique_cap<L4::Ipc_gate>();
+    if (!cap_alive(weak_gate.get()) || (strong && !cap_alive(strong_gate.get())))
+        return -EINVAL;
+    size_t handle = 0;
+    while (handle < refs.size()) {
+        auto &ref = refs[handle];
+        if (ref.has_weak() && same_gate(ref.weak_gate.get(), weak_gate.get()))
+            break;
+        ++handle;
+    }
+    if (handle == refs.size()) {
+        handle = 0;
+        while (handle < refs.size() && refs[handle].has_weak())
+            ++handle;
+        if (handle >= Max_handles)
+            return -ENOSPC;
+        if (handle == refs.size())
+            refs.emplace_back();
+        refs[handle].weak_gate = std::move(weak_gate);
+        refs[handle].owner = object.pointer;
+    }
+    auto &ref = refs[handle];
+    // 同じweak gateへの参照は同じhandleにまとめ、既に持つstrong gateと矛盾する転送は拒否する。
+    if (ref.owner != object.pointer || (strong && ref.has_strong()
+        && !same_gate(ref.strong_gate.get(), strong_gate.get())))
+        return -EINVAL;
+    if (strong) {
+        if (!ref.has_strong())
+            ref.strong_gate = std::move(strong_gate);
+        ++ref.buffer_strong;
+    } else
+        ++ref.buffer_weak;
+    incoming.refs.push_back({handle, strong});
+    object.pointer = handle + 1;
+    object.cookie = 0;
+    return 0;
+}
+
+long Binder_objects::prepare_receive()
+{
+    slots.resize(Max_transfer_caps);
+    for (auto &slot : slots) {
+        if (!slot.is_valid())
+            slot = L4Re::Util::make_unique_cap<void>();
+        if (!slot.is_valid())
+            return -ENOMEM;
+    }
+    return 0;
+}
+
+void Binder_objects::receive_windows()
+{
+    auto br = l4_utcb_br();
+    br->bdr = 0;
+    for (size_t i = 0; i < slots.size(); ++i)
+        br->br[i] = slots[i].get().cap() | L4_RCV_ITEM_SINGLE_CAP | L4_RCV_ITEM_LOCAL_ID;
+    br->br[slots.size()] = 0;
+}
+
+void Binder_objects::release_received(l4_msgtag_t tag, l4_umword_t const *words)
+{
+    if (l4_msgtag_has_error(tag) || l4_msgtag_items(tag) > slots.size()
+        || l4_msgtag_words(tag) + 2 * l4_msgtag_items(tag) > L4_UTCB_GENERIC_DATA_SIZE) {
+        for (auto &slot : slots)
+            slot.reset();
+        return;
+    }
+    unsigned first = l4_msgtag_words(tag);
+    for (unsigned i = 0; i < l4_msgtag_items(tag); ++i) {
+        L4::Ipc::Snd_fpage item(words[first + 2*i], words[first + 2*i + 1]);
+        if (item.cap_received())
+            slots[i].reset();
+    }
+}
+
+long Binder_objects::enable_notifications()
+{
+    return initialize_deletion_irq(*this);
+}
+
+bool Binder_objects::release_buffer(Binder_holds &holds)
+{
+    for (auto entry : holds.refs) {
+        auto &ref = refs[entry.id];
+        --(entry.strong ? ref.buffer_strong : ref.buffer_weak);
+        ref.collect();
+    }
+    bool local = !holds.nodes.empty();
+    for (auto entry : holds.nodes)
+        if (auto node = node_at(entry.id))
+            --(entry.strong ? node->buffer_strong : node->buffer_weak);
+    holds = {};
+    return local;
+}
+
+void Binder_node::announce(bool acquire, std::vector<unsigned char> &events)
+{
+    if (!weak_announced) {
+        weak_announced = weak_pending = true;
+        append_event(events, Br_increfs, *this);
+    }
+    if (acquire && !strong_announced) {
+        strong_announced = strong_pending = true;
+        append_event(events, Br_acquire, *this);
+    }
+}
+
+void Binder_objects::refresh(std::vector<unsigned char> &returned)
+{
+    // IPC中の未公開gateは、まだ相手側の参照数に反映されていない。
+    if (publishing)
+        return;
+    for (auto &node : nodes) {
+        bool strong = gate_referenced(node.strong) || node.buffer_strong;
+        bool weak = gate_referenced(node.weak) || node.buffer_weak || strong;
+        if (weak)
+            node.announce(strong, returned);
+        if (!strong && node.strong_announced && !node.strong_pending) {
+            node.strong_announced = false;
+            append_event(returned, Br_release, node);
+        }
+        if (!weak && !node.strong_announced && node.weak_announced && !node.weak_pending) {
+            node.weak_announced = false;
+            append_event(returned, Br_decrefs, node);
+        }
+    }
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](auto const &node) {
+        return !node.strong.cap.is_valid() && !node.weak.cap.is_valid()
+            && !node.strong_announced && !node.weak_announced;
+    }), nodes.end());
+}
+}

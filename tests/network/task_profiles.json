@@ -1,0 +1,14 @@
+{
+  "Profiles": [
+    {
+      "Name": "TimerSlackNormal",
+      "Actions": [{"Name": "SetTimerSlack", "Params": {"Slack": "50000"}}]
+    }
+  ],
+  "AggregateProfiles": [
+    {"Name": "SCHED_SP_FOREGROUND", "Profiles": ["TimerSlackNormal"]},
+    {"Name": "SCHED_SP_TOP_APP", "Profiles": ["TimerSlackNormal"]},
+    {"Name": "CPUSET_SP_SYSTEM", "Profiles": ["TimerSlackNormal"]},
+    {"Name": "CPUSET_SP_TOP_APP", "Profiles": ["TimerSlackNormal"]}
+  ]
+}

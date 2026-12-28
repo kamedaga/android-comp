@@ -1,0 +1,113 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(e) do { if (!(e)) { printf("FAIL line %d errno %d: %s\n", __LINE__, errno, #e); exit(1); } } while (0)
+
+static const char command[] = "5\n--runtime-args\n--setuid=1000\n--setgid=1000\n"
+                              "--seinfo=platform\n--package-name=test.client\n";
+
+static int connect_to(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    strcpy(addr.sun_path, path);
+    if (!connect(fd, (void *)&addr, sizeof(addr))) return fd;
+    close(fd);
+    return -1;
+}
+
+static void child(int writer)
+{
+    uint32_t header[2] = {0x20080522, 0}, caps[6] = {};
+    CHECK(syscall(SYS_capget, header, caps) == 0);
+    CHECK(caps[3] == (writer ? 16U : 0) && caps[4] == caps[3]);
+    CHECK(open("/parent", O_RDONLY) < 0);
+    CHECK(open(writer ? "/private" : "/writer", O_RDONLY) < 0);
+    int fd = open(writer ? "/writer" : "/private", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(syscall(SYS_setresgid, 1000, 1000, 1000) == 0);
+    CHECK(syscall(SYS_setresuid, 1000, 1000, 1000) == 0 && geteuid() == 1000);
+    CHECK(fork() < 0 && errno == EACCES);
+    int prop = connect_to("/dev/socket/property_service");
+    CHECK((prop >= 0) == writer);
+    if (prop >= 0) close(prop);
+    int client = connect_to("/dev/socket/zygote");
+    CHECK((client >= 0) == writer);
+    if (writer) {
+        CHECK(write(client, command, sizeof(command)-1) == sizeof(command)-1);
+        unsigned char response[5];
+        CHECK(read(client, response, 5) == 5 && !response[4]);
+        close(client);
+    }
+    _exit(0);
+}
+
+static void join(pid_t pid)
+{
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+static int fixed_child(void)
+{
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        int fd = open("/parent", O_RDONLY);
+        CHECK(fd >= 0);
+        close(fd);
+        CHECK(syscall(SYS_setresgid, 10001, 10001, 10001) == 0);
+        CHECK(syscall(SYS_setresuid, 10001, 10001, 10001) == 0 && geteuid() == 10001);
+        CHECK(fork() < 0 && errno == EACCES);
+        _exit(0);
+    }
+    join(pid);
+    puts("PASS: fixed child grants.");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "fixed")) return fixed_child();
+    CHECK(getenv("ANDROID_SOCKET_zygote"));
+    setbuf(stdout, NULL);
+    int server = atoi(getenv("ANDROID_SOCKET_zygote"));
+    CHECK(listen(server, 1) == 0);
+    pid_t writer = fork();
+    CHECK(writer >= 0);
+    if (!writer) {
+        close(server);
+        child(1);
+    }
+    int connection = accept(server, NULL, NULL);
+    CHECK(connection >= 0);
+    char request[sizeof(command)-1];
+    CHECK(read(connection, request, sizeof(request)) == sizeof(request));
+    CHECK(!memcmp(command, request, sizeof(request)));
+    pid_t app = fork();
+    CHECK(app >= 0);
+    if (!app) {
+        close(connection);
+        close(server);
+        child(0);
+    }
+    unsigned char response[] = {app >> 24, app >> 16, app >> 8, app, 0};
+    CHECK(write(connection, response, sizeof(response)) == sizeof(response));
+    join(writer);
+    join(app);
+    CHECK(fork() < 0 && errno == EACCES);
+    puts("PASS: separate grants for same UID.");
+    return 0;
+}

@@ -1,6 +1,7 @@
 #include "android.h"
 #include "properties.h"
 #include "zygote.h"
+#include "lifecycle.h"
 #include "syscalls.h"
 #include <l4/re/env>
 #include <string_view>
@@ -73,6 +74,8 @@ void initialize_sockets(Thread_state &thread, Environment *environment)
         }
         return;
     }
+    // 公開時に受信スレッドの開始を待つ。runtime_wait はロックを保持して呼ぶ。
+    runtime_lock();
     Environment guest;
     constexpr std::string_view prefix = "CAPCOMP_SOCKET=";
     for (auto &entry : *environment) {
@@ -85,6 +88,7 @@ void initialize_sockets(Thread_state &thread, Environment *environment)
             guest.push_back(std::move(entry));
     }
     environment->swap(guest);
+    runtime_unlock();
 }
 
 long android_connect(Thread_state &thread, Registers &r)

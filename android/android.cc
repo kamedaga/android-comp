@@ -2,6 +2,7 @@
 #include "bpf.h"
 #include "cgroup.h"
 #include "launch.h"
+#include "memfd.h"
 #include "properties.h"
 #include "ram_files.h"
 #include <l4/re/env>
@@ -40,14 +41,24 @@ Guest_setup &android_setup()
 __attribute__((constructor)) static void load_android()
 {
     android_setup().restore_file = restore_map;
-    android_setup().stat = network_stat;
+    android_setup().stat = android_stat;
     android_setup().proc_text = cgroup_membership;
     register_setup(android_setup());
+    register_syscall(16, [](Thread_state &thread, Registers &r) -> long {
+        // libcutils は memfd でも ASHMEM_GET_SIZE で互換性を確認する。
+        constexpr uint32_t Ashmem_get_size = 0x7704;
+        if (uint32_t(r.rsi) == Ashmem_get_size) {
+            auto fd = thread.files->get(uint32_t(r.rdi));
+            if (fd && fd->object->kind == File_object::Kind::Memfd)
+                return memfd_size(*fd->object->shared_backing);
+        }
+        return linux_syscall(thread, r);
+    });
     register_syscall(41, android_socket);
     register_syscall(321, [](Thread_state &thread, Registers &r) { return bpf_call(thread, r); });
     register_syscall(72, bpf_fcntl);
-    register_syscall(191, network_xattr);
-    register_syscall(192, network_xattr);
+    register_syscall(191, android_xattr);
+    register_syscall(192, android_xattr);
     for (auto number : {82, 83, 84, 87, 90, 92, 258, 260, 263, 264, 268, 316})
         register_syscall(number, network_change);
     for (auto number : {56, 57, 58}) register_syscall(number, android_clone);

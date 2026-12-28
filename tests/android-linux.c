@@ -75,6 +75,9 @@ static void mount_storage(void)
     CHECK(unshare(CLONE_NEWNS) == 0);
     CHECK(mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0);
     CHECK(mount("/mnt/user/0", "/storage", NULL, MS_BIND | MS_REC, NULL) == 0);
+    struct stat mount_point;
+    CHECK(stat("/storage", &mount_point) == 0 && mount_point.st_mode == (S_IFDIR | 0710));
+    CHECK(mount_point.st_uid == 2000 && mount_point.st_gid == 9997);
     int fd = open("/storage/fixture", O_RDONLY);
     CHECK(fd >= 0);
     close(fd);
@@ -125,6 +128,11 @@ static void transfer_fixture(int stream, int sending)
 
 static void writer(void)
 {
+    int memory = memfd_create("ashmem", MFD_ALLOW_SEALING);
+    CHECK(memory >= 0 && ftruncate(memory, 4096) == 0);
+    CHECK(ioctl(memory, 0x7704) == 4096);
+    CHECK(ftruncate(memory, 8192) == 0 && ioctl(memory, 0x7704) == 8192);
+    close(memory);
     mount_storage();
     CHECK(!getenv("CAPCOMP_SOCKET"));
     CHECK(getenv("ANDROID_SOCKET_zygote") && getenv("ANDROID_SOCKET_lmkd"));
@@ -411,15 +419,18 @@ static void app_storage(void)
         CHECK(unshare(CLONE_NEWNS) == 0);
         const char *paths[] = {"/data/data", "/data/user", "/data/user_de",
                                "/data/misc/profiles/cur", "/data/misc/profiles/ref"};
+        char context[64];
+        CHECK(getxattr("/data/user", "security.selinux", context, sizeof(context)) > 0);
+        CHECK(!strcmp(context, "u:object_r:system_userdir_file:s0"));
         CHECK(mkdir("/data/data/hidden", 0700) == 0);
         for (unsigned i = 0; i < sizeof(paths)/sizeof(*paths); ++i)
             CHECK(mount("tmpfs", paths[i], "tmpfs", MS_NOSUID|MS_NODEV|MS_NOEXEC, "uid=0,gid=0,mode=0751") == 0);
         CHECK(stat("/data/data/hidden", &st) < 0 && errno == ENOENT);
         CHECK(symlink("/data/data", "/data/user/0") == 0);
         CHECK(symlinkat("/data/data", AT_FDCWD, "/data/user/0") < 0 && errno == EEXIST);
+        CHECK(lstat("/data/user/0", &st) == 0 && S_ISLNK(st.st_mode) && st.st_size == 10);
         char target[32] = {};
         CHECK(readlink("/data/user/0", target, sizeof(target)) == 10 && !strcmp(target, "/data/data"));
-        CHECK(lstat("/data/user/0", &st) == 0 && S_ISLNK(st.st_mode));
         CHECK(stat("/data/user/0", &st) == 0 && S_ISDIR(st.st_mode));
         CHECK(mkdir("/data/user_de/0", 0700) == 0);
         CHECK(mkdir("/data/user_de/0/test.client", 0700) == 0);

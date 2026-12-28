@@ -1,5 +1,7 @@
 #include "launch.h"
 #include "android.h"
+#include <l4/re/env>
+#include <l4/sys/semaphore>
 #include <cstring>
 #include <fcntl.h>
 
@@ -31,6 +33,9 @@ void configure_launcher(Thread_state &thread, Environment *environment)
         compact_android_log = android_setup().settings & Compact_log;
         return;
     }
+    auto ready = L4Re::Env::env()->get_cap<L4::Semaphore>("wait_for_service");
+    if (ready.is_valid() && l4_error(ready->down(L4_IPC_NEVER)) < 0)
+        fail("Cannot wait for service");
     auto &process = *thread.process;
     if (zygote) {
         process.files->limit = Max_fds;

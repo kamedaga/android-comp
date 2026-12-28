@@ -11,3 +11,14 @@ network: launcher
 	bash tools/network.sh
 check-network: all network
 	bash tools/check-network.sh
+
+.PHONY: drivers system graphics android run
+drivers:
+	bash tools/drivers.sh
+system:
+	bash tools/system.sh
+graphics: system
+	bash tools/graphics.sh
+android: all network drivers graphics
+run: android
+	bash tools/run.sh

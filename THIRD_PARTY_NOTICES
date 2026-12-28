@@ -249,3 +249,11 @@ Commit: 26ef162fc415c5d6a495290894ba29d436f7715a
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+Graphics build dependencies
+---------------------------
+The build downloads Mesa 25.1.9 (https://archive.mesa3d.org/mesa-25.1.9.tar.xz),
+libdrm 2.4.124 (https://dri.freedesktop.org/libdrm/libdrm-2.4.124.tar.xz)
+and the AOSP android16-release IMapper.h header (Apache-2.0).
+See the upstream source trees and the header for their respective licenses.
+The Android SDK system image and NDK are supplied separately.

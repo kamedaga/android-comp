@@ -5,7 +5,9 @@
 namespace Capcomp {
 void initialize_sockets(Thread_state &, Environment *);
 long android_socket(Thread_state &, Registers &);
-long network_xattr(Thread_state &, Registers &);
+char const *network_metadata(Thread_state &, std::string const &, Linux_stat &);
+long android_xattr(Thread_state &, Registers &);
+long android_stat(Thread_state &, std::string const &, Linux_stat &);
 long network_stat(Thread_state &, std::string const &, Linux_stat &);
 long network_change(Thread_state &, Registers &);
 long network_open(Thread_state &, Registers const &, std::string const &);

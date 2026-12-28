@@ -5,7 +5,7 @@
 #include <cstring>
 
 namespace Capcomp {
-static char const *network_metadata(Thread_state &thread, std::string const &name, Linux_stat &stat)
+char const *network_metadata(Thread_state &thread, std::string const &name, Linux_stat &stat)
 {
     if (name == "apex/com.android.tethering/bin/for-system" ||
         name == "apex/com.android.tethering/bin/for-system/clatd") {
@@ -28,27 +28,6 @@ static char const *network_metadata(Thread_state &thread, std::string const &nam
     stat.gid = pin.gid;
     stat.inode = pin.map ? pin.map : 0x10000 + pin.program;
     return name == "sys/fs/bpf" ? "u:object_r:fs_bpf:s0" : "u:object_r:fs_bpf_net_shared:s0";
-}
-
-long network_xattr(Thread_state &thread, Registers &r)
-{
-    std::string path;
-    long result = path_at(thread, AT_FDCWD, r.rdi, path, r.rax == 191);
-    if (result < 0) return result;
-    Linux_stat stat{};
-    auto label = network_metadata(thread, path, stat);
-    if (!label) return linux_syscall(thread, r);
-    auto &space = *thread.process->address_space;
-    char attr[256];
-    result = guest_path(space, r.rsi, attr);
-    if (result < 0) return result;
-    if (strcmp(attr, "security.selinux")) return -ENODATA;
-    size_t size = strlen(label) + 1;
-    if (!r.r10) return size;
-    if (r.r10 < size) return -ERANGE;
-    if (!space.writable(r.rdx, size)) return -EFAULT;
-    memcpy(reinterpret_cast<void *>(r.rdx), label, size);
-    return size;
 }
 
 long network_stat(Thread_state &thread, std::string const &name, Linux_stat &stat)
@@ -120,22 +99,8 @@ struct Setting final : File_ops {
 long network_open(Thread_state &thread, Registers const &r, std::string const &name)
 {
     if (cgroup_path(name)) return open_cgroup(thread, name, r.rdx);
-    auto kind = File_object::Kind::External;
     std::shared_ptr<File_ops> ops;
-    char const *entry = nullptr;
-    if (name == "apex/com.android.tethering/etc/bpf/netd_shared") entry = "netd.o";
-    else if (name == "apex/com.android.tethering/etc/bpf/net_shared") entry = "clatd.o";
-    if (entry) {
-        if (!(r.rdx & O_DIRECTORY) || (r.rdx & (O_ACCMODE | O_CREAT | O_APPEND | O_TRUNC)))
-            return -ENOSYS; // 通常の open_path で処理する。
-        auto &root = *thread.filesystem->root;
-        std::shared_ptr<File_object> file;
-        long result = lookup_file(root, name.c_str(), file);
-        if (result != -EISDIR) return result < 0 ? result : -ENOTDIR;
-        // ディレクトリだけが公開された場合、未公開のオブジェクトを列挙しない。
-        if (lookup_file(root, (name + "/" + entry).c_str(), file) < 0) entry = nullptr;
-        kind = File_object::Kind::Directory;
-    } else if (!name.compare(0, 9, "proc/sys/") && L4Re::Env::env()->get_cap<void>("bpf_loader").is_valid()) {
+    if (!name.compare(0, 9, "proc/sys/") && L4Re::Env::env()->get_cap<void>("bpf_loader").is_valid()) {
         if (name == "proc/sys/kernel/unprivileged_bpf_disabled") ops = std::make_shared<Setting>('0');
         else if (name == "proc/sys/net/core/bpf_jit_enable" || name == "proc/sys/net/core/bpf_jit_kallsyms")
             ops = std::make_shared<Setting>('1');
@@ -144,10 +109,9 @@ long network_open(Thread_state &thread, Registers const &r, std::string const &n
     } else return -ENOSYS;
     auto desc = std::make_shared<File_description>();
     desc->object = std::make_shared<File_object>();
-    desc->object->kind = kind;
+    desc->object->kind = File_object::Kind::External;
     desc->object->ops = std::move(ops);
     desc->object->path = name;
-    if (entry) desc->object->directory_entries.emplace_back(entry);
     desc->flags = r.rdx & (O_ACCMODE | O_NONBLOCK | Linux_o_path);
     return thread.files->install(std::move(desc), r.rdx & O_CLOEXEC);
 }

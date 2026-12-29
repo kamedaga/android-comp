@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <sched.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,8 +127,26 @@ static void transfer_fixture(int stream, int sending)
     close(fd);
 }
 
+static void check_large_memfd(void)
+{
+    const size_t size = 4 * 1024 * 1024;
+    int fd = memfd_create("shared-cache", MFD_CLOEXEC);
+    CHECK(fd >= 0 && ftruncate(fd, size) == 0);
+    unsigned char *rw = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    const unsigned char *ro = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(rw != MAP_FAILED && ro != MAP_FAILED);
+    CHECK(close(fd) == 0);
+    CHECK(ro[0] == 0 && rw[size - 1] == 0);
+    rw[0] = 1;
+    rw[size - 1] = 2;
+    CHECK(munmap(rw, size) == 0);
+    CHECK(ro[0] == 1 && ro[size - 1] == 2);
+    CHECK(munmap((void *)ro, size) == 0);
+}
+
 static void writer(void)
 {
+    check_large_memfd();
     int memory = memfd_create("ashmem", MFD_ALLOW_SEALING);
     CHECK(memory >= 0 && ftruncate(memory, 4096) == 0);
     CHECK(ioctl(memory, 0x7704) == 4096);
@@ -190,7 +209,15 @@ static void vfs(void)
     CHECK(fd >= 0);
     char request[] = "u:r:client:s0 u:object_r:test:s0 7 1";
     CHECK(write(fd, request, sizeof(request)-1) == sizeof(request)-1);
+    int other = open("/sys/fs/selinux/access", O_RDWR);
+    CHECK(other >= 0 && read(other, reply, sizeof(reply)) == 0);
+    char unknown[] = "u:r:client:s0 u:object_r:other:s0 7 1";
+    CHECK(write(other, unknown, sizeof(unknown)-1) == sizeof(unknown)-1);
+    CHECK(read(other, reply, 2) == 2 && !memcmp(reply, "0 ", 2));
     CHECK(read(fd, reply, sizeof(reply)) > 0 && !strncmp(reply, "5 ffffffff ", 11));
+    CHECK(read(other, reply, 8) == 8 && !memcmp(reply, "ffffffff", 8));
+    CHECK(write(other, "invalid", 7) < 0 && errno == EINVAL);
+    close(other);
     close(fd);
     struct statfs info;
     CHECK(statfs("/sys/fs/selinux", &info) == 0 && (uint32_t)info.f_type == 0xf97cff8c);
@@ -198,12 +225,19 @@ static void vfs(void)
     puts("PASS: shared directories, SELinux access and Binder registration.");
 }
 
+static void send_log(int fd, int id, int priority, const char *tag, const char *message)
+{
+    unsigned char header[12] = {[0] = id, [11] = priority};
+    struct iovec vectors[] = {
+        {header, sizeof header}, {(void *)tag, strlen(tag)+1}, {(void *)message, strlen(message)+1}
+    };
+    struct msghdr msg = {.msg_iov = vectors, .msg_iovlen = 3};
+    CHECK(sendmsg(fd, &msg, 0) == (long)(sizeof header + strlen(tag) + strlen(message) + 2));
+}
+
 static void log_packet(int fd, const char *message)
 {
-    unsigned char header[12] = {[11] = message[0] == '!' ? 3 : 4};
-    struct iovec vectors[] = {{header,12}, {"probe",6}, {(void *)message,strlen(message)+1}};
-    struct msghdr msg = {.msg_iov = vectors, .msg_iovlen = 3};
-    CHECK(sendmsg(fd, &msg, 0) == (long)strlen(message) + 19);
+    send_log(fd, 0, message[0] == '!' ? 3 : 4, "probe", message);
 }
 
 static void wait_update(uint32_t *area, uint32_t previous, const char *value)
@@ -224,6 +258,10 @@ static void log_and_fork(uint32_t *area, int stream)
     CHECK(fd >= 0);
     log_packet(fd, "!parent-debug");
     log_packet(fd, "parent-log");
+    int prop = open("/system/build.prop", O_RDONLY);
+    CHECK(prop >= 0);
+    const char *view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, prop, 0);
+    CHECK(view != MAP_FAILED);
     int ready[2];
     CHECK(pipe(ready) == 0);
     pid_t pid = fork();
@@ -239,6 +277,11 @@ static void log_and_fork(uint32_t *area, int stream)
         close(ready[1]);
         CHECK(read(ready[0], &go, 1) == 1);
         close(ready[0]);
+        // 親の close と unmap の後に、子が FD と共有写像を初めて読む。
+        char prefix[3];
+        CHECK(read(prop, prefix, sizeof prefix) == 3 && !memcmp(prefix, "ro.", 3));
+        CHECK(close(prop) == 0 && !memcmp(view, "ro.", 3));
+        CHECK(munmap((void *)view, 4096) == 0);
         CHECK(write(stream, "C", 1) == 1);
         transfer_fixture(stream, 0);
         transfer_fixture(stream, 1);
@@ -256,6 +299,7 @@ static void log_and_fork(uint32_t *area, int stream)
     }
     close(stream);
     close(ready[0]);
+    CHECK(close(prop) == 0 && munmap((void *)view, 4096) == 0);
     CHECK(write(ready[1], "G", 1) == 1);
     close(ready[1]);
     int status;
@@ -480,8 +524,57 @@ static void app_storage(void)
     CHECK(stat("/data/user/0/test.client/msg", &st) < 0);
 }
 
+static void boot_log(void)
+{
+    int fd = local_connect(SOCK_DGRAM, "/dev/socket/logdw");
+    CHECK(fd >= 0);
+    log_packet(fd, "boot-filtered");
+    send_log(fd, 0, 4, "Zygote", "boot-visible");
+    send_log(fd, 0, 7, "probe", "boot-fatal");
+    send_log(fd, 4, 6, "probe", "boot-crash");
+    close(fd);
+}
+
+static void check_profiles(void)
+{
+    int priority = 1, value = -1;
+    CHECK(!syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &priority));
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_FIFO);
+    CHECK(!syscall(SYS_sched_getparam, 0, &value) && value == 1);
+    priority = 100;
+    CHECK(syscall(SYS_sched_setparam, 0, &priority) < 0 && errno == EINVAL);
+    priority = 0;
+    CHECK(!syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &priority));
+    CHECK(syscall(SYS_sched_getscheduler, 0) == SCHED_OTHER);
+    struct statfs fs;
+    CHECK(!statfs("/dev/cpuset", &fs) && fs.f_type == 0x27e0eb);
+    int nested = open("/dev/cpuset/application/performance/tasks", O_WRONLY);
+    CHECK(nested >= 0 && write(nested, "0", 1) == 1 && !close(nested));
+    int dir = open("/dev/cpuset/system-background", O_DIRECTORY | O_RDONLY);
+    CHECK(dir >= 0);
+    int fd = openat(dir, "tasks", O_WRONLY);
+    CHECK(fd >= 0 && write(fd, "0", 1) == 1 && !close(fd) && !close(dir));
+    fd = open("/dev/cpuctl/top-app/cgroup.procs", O_WRONLY);
+    CHECK(fd >= 0 && write(fd, "0\n", 2) == 2);
+    CHECK(write(fd, "9x", 2) < 0 && errno == EINVAL);
+    CHECK(write(fd, "999999", 6) < 0 && errno == ESRCH && !close(fd));
+    fd = open("/proc/thread-self/cgroup", O_RDONLY);
+    char buf[256] = {0};
+    CHECK(fd >= 0 && read(fd, buf, sizeof(buf)-1) > 0 && !close(fd));
+    CHECK(strstr(buf, "1:cpu:/top-app\n") && strstr(buf, "2:cpuset:/system-background\n"));
+    CHECK(open("/dev/cpuset/invalid/tasks", O_WRONLY) < 0 && errno == ENOENT);
+    CHECK(!prctl(PR_SET_TIMERSLACK, 40000000UL, 0UL, 0UL, 0UL));
+    CHECK(prctl(PR_GET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL) == 40000000);
+    snprintf(buf, sizeof(buf), "/proc/%ld/timerslack_ns", syscall(SYS_gettid));
+    fd = open(buf, O_RDWR);
+    CHECK(fd >= 0 && read(fd, buf, 9) == 9 && !memcmp(buf, "40000000\n", 9));
+    CHECK(write(fd, "50000", 5) == 5 && !close(fd));
+    CHECK(prctl(PR_GET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL) == 50000);
+}
+
 static void legacy(void)
 {
+    check_profiles();
     const char *names[] = {"zygote", "usap_pool_primary", "dnsproxyd", "fwmarkd", "lmkd"};
     for (unsigned i = 0; i < sizeof(names)/sizeof(*names); ++i) {
         char key[64];
@@ -490,6 +583,7 @@ static void legacy(void)
     }
     int fd = local_connect(SOCK_DGRAM, "/dev/socket/logdw");
     CHECK(fd >= 0);
+    log_packet(fd, "profile-groups-and-timer-slack");
     log_packet(fd, "legacy-options");
     close(fd);
 }
@@ -498,7 +592,8 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     CHECK(argc == 2);
-    if (!strcmp(argv[1], "legacy")) legacy();
+    if (!strcmp(argv[1], "boot")) boot_log();
+    else if (!strcmp(argv[1], "legacy")) legacy();
     else if (!strcmp(argv[1], "app")) app_storage();
     else if (!strcmp(argv[1], "writer")) writer();
     else reader();

@@ -8,9 +8,16 @@ function policy.memory(mib)
   return L4.Env.user_factory:create(L4.Proto.Factory, mib * MiB, "allow="):m("rs")
 end
 
+-- Moe は allocator の破棄時に配下の Dataspace も破棄する。
+-- 送信元の終了後も受信側が読めるよう、チャネル用の枠だけを共有する。
+local binder_memory
 function policy.guest(mib, modules)
   local caps = {comp_module = files.rom("linux-comp.so"), linux_memory = policy.memory(mib)}
   for i, name in ipairs(modules or {"android"}) do
+    if name == "binder" then
+      binder_memory = binder_memory or policy.memory(64)
+      caps.binder_memory = binder_memory
+    end
     caps["comp_module" .. (i + 1)] = files.rom(name .. "-comp.so")
   end
   return caps
@@ -30,6 +37,7 @@ end
 -- 生成元の初期Capabilityを列挙せず、子に必要なものだけを選ぶ。
 local function shared(caps)
   return {
+    binder_memory = caps.binder_memory and caps.binder_memory:m("rs"),
     linux_binder = caps.linux_binder and caps.linux_binder:m("rs"),
     linux_hwbinder = caps.linux_hwbinder and caps.linux_hwbinder:m("rs"),
     android_log = caps.android_log and caps.android_log:m("r"),
@@ -58,7 +66,16 @@ function policy.zygote(caps, owner, kernel_mib, system, apps)
   local factory = L4.Env.factory:create(L4.Proto.Factory, kernel_mib * MiB)
   L4.enable_spawn(owner, spawn, factory, 0, issuer)
   caps.zygote_spawn = spawn:m("rs")
+  -- TIDs are shared only by this Zygote family. Only system_server may
+  -- publish cross-process scheduling requests.
+  local profiles = L4.Env.user_factory:create(L4.Proto.Dataspace, 896 * 1024)
   local writer = shared(caps)
+  writer.profile_writer = profiles:m("rw")
+  local webview = loader:create_namespace({})
+  local renderer, web_issuer = loader:new_channel(), loader:new_channel()
+  L4.enable_spawn(owner, renderer, factory, 0, web_issuer, nil, 1053)
+  writer.web_issuer = web_issuer:m("r")
+  writer.webview_sockets = webview:m("rs")
   if caps.linux_sockets then writer.linux_sockets = caps.linux_sockets:m("rs") end
   if caps.lmkd_sockets then writer.lmkd_sockets = caps.lmkd_sockets:m("rs") end
   if caps.prop_changed then writer.prop_notify0 = caps.prop_changed:m("r") end
@@ -70,7 +87,16 @@ function policy.zygote(caps, owner, kernel_mib, system, apps)
   L4.add_app(owner, 1000, "u:r:system_server:s0", system.mib * MiB,
              system.files, assert(system.properties):m("rw"), writer)
   local reader = shared(caps)
+  reader.profile_reader = profiles:m("r")
   if caps.prop_changed then reader.prop_changed = caps.prop_changed:m("rs") end
+  -- WebView Zygote の抽象ソケットは通常のアプリや親の制御ソケットと分離する。
+  local child = shared(caps)
+  policy.allow_fork(child, 512)
+  child.zygote_spawn = renderer:m("rs")
+  L4.add_app(owner, 0, "u:r:isolated_app:s0", apps[1].mib * MiB, apps[1].files, nil, reader, true)
+  child.linux_sockets = webview:m("rws")
+  child.profile_reader = profiles:m("r")
+  L4.add_app(owner, 1053, "u:r:webview_zygote:s0", system.mib * MiB, apps[1].files, nil, child)
   for _, app in ipairs(apps) do
     L4.add_app(owner, app.uid, app.context, app.mib * MiB, app.files, nil, reader)
   end

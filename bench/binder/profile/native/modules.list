@@ -1,0 +1,9 @@
+modaddr 0x01100000
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+entry ipc_echo
+roottask moe rom/native.cfg
+module l4re
+module ned
+module native.cfg
+module ipc-echo

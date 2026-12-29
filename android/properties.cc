@@ -1,4 +1,5 @@
 #include "properties.h"
+#include "execution.h"
 #include "memfd.h"
 #include <l4/re/env>
 #include <l4/sys/semaphore>
@@ -242,7 +243,8 @@ void initialize_properties(File_namespace &files)
 struct Property_connection final : Unix_service {
     std::string reply;
     size_t offset = 0;
-    unsigned events() const override { return reply.empty() ? 4 : 1; }
+    bool updating = false;
+    unsigned events() const override { return updating ? 0 : reply.empty() ? 4 : 1; }
     long transfer(Io_vector const *, size_t, size_t, bool) override;
 };
 
@@ -254,7 +256,7 @@ std::shared_ptr<Unix_service> property_service()
 long Property_connection::transfer(Io_vector const *vectors, size_t count, size_t total, bool write)
 {
     if (write) {
-        if (!reply.empty())
+        if (updating || !reply.empty())
             return -EPIPE;
         if (total > 4096)
             return -EMSGSIZE;
@@ -262,7 +264,14 @@ long Property_connection::transfer(Io_vector const *vectors, size_t count, size_
         for (size_t i = 0; i < count; ++i)
             if (vectors[i].size)
                 request.append(reinterpret_cast<char const *>(vectors[i].base), vectors[i].size);
-        auto result = update(request);
+        // 接続の状態だけをruntime下で変更し、値の排他には共有Areaのlockを使う。
+        updating = true;
+        uint32_t result;
+        {
+            State_release unlock;
+            result = update(request);
+        }
+        updating = false;
         reply.assign(reinterpret_cast<char const *>(&result), sizeof(result));
         return total;
     }

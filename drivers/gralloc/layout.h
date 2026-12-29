@@ -44,9 +44,13 @@ struct __attribute__((packed)) Layout {
   {
     if (width <= 0 || width > 4096 || height <= 0 || height > 4096 || format != 1)
       return false;
-    // GPU専用画像にはCPUの線形写像がないので、両方のusageを要求されたら断る。
-    if (gpu())
-      return bytes() <= Gpu_ipc::Max_image_bytes && !(usage & ~uint64_t(0x1b00));
+    if (gpu()) {
+      // ranchu はプレビューと JPEG 変換用の中間画像を CAMERA_OUTPUT で確保する。
+      constexpr uint64_t Camera_output = 0x20000;
+      uint64_t allowed = 0x1b00;
+      if (usage & Camera_output) allowed |= Camera_output | 0x3;
+      return bytes() <= Gpu_ipc::Max_image_bytes && !(usage & ~allowed);
+    }
     return usage && !(usage & ~uint64_t(0x33));
   }
   size_t bytes() const { return size_t(width) * height * 4; }

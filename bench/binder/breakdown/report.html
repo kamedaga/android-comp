@@ -1,0 +1,69 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Binder 同期 RPC の区間計測</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7f6;color:#173041;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1050px;margin:auto;padding:30px 24px 64px}h1{font-size:clamp(22px,4vw,34px);margin:3px 0 12px}h2{font-size:18px;margin:0 0 10px}
+small,.hint{color:#4c6271;font-size:13px}header,nav,.row,.metrics{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+header{justify-content:space-between}select,button,input{font:inherit;color:inherit;accent-color:#006b65}select,button{border:1px solid #b5c3c8;padding:6px 10px;background:white;border-radius:5px}button{cursor:pointer}
+section{border:1px solid #d8e0e2;background:white;border-radius:10px;margin:14px 0;padding:20px 22px}
+.metrics{justify-content:space-between}.metrics b{font-size:24px;display:block;line-height:1.3}.accent{color:#006d66}.metrics div{min-width:140px}
+.bar{height:24px;display:flex;background:#edf1f3;border-radius:4px;overflow:hidden;margin:9px 0}
+table{border-collapse:collapse;width:100%;font-size:14px}th,td{padding:4px 8px;text-align:right;border-bottom:1px solid #e1e6e7}
+td:first-child,th:first-child{text-align:left}tr:last-child td{border:0}.highlight{background:#e3f4ef;font-weight:600}
+i{display:inline-block;height:10px;width:10px;border-radius:2px;margin-right:7px}.split{display:grid;grid-template-columns:1.5fr 1fr;gap:24px}
+p{margin:10px 0}.rail{position:relative;height:18px;background:#eef2f3;margin:5px 0 10px}.rail span{position:absolute;height:100%;background:#b36721}
+@media(max-width:740px){main{padding:14px 10px}section{padding:14px}.split{grid-template-columns:1fr}td,th{padding:4px;font-size:12px}.metrics b{font-size:21px}}
+</style>
+<main>
+<small>KVM　/　Fiasco.OC + RCU IPI　/　AMD64</small>
+<header><h1>Binder 同期 RPC の往復時間</h1>
+<nav><select id="cpu" aria-label="vCPU"></select><select id="size" aria-label="本文サイズ"></select><select id="mode" aria-label="計測点"><option value="light">主要点のみ</option><option value="detail">詳細計測</option></select></nav></header>
+<section><div class="metrics" id="metrics"></div><div class="hint" id="summary"></div></section>
+<section><h2>往復の内訳　<span class="hint">算術平均・µs</span></h2>
+<div id="stack"></div><div class="split"><table id="stages"></table><aside>
+<h2>計測による変化</h2><table id="latency"></table>
+<p class="hint">各起動で集計した値の中央値。素の IPC は別タスク間で同じ長さを返す対照実験で、Binder 区間には含めません。</p>
+<h2>時間が重なる処理</h2><p id="overlap"></p><p class="hint">解放中に別スレッドの処理が進む場合があります。左の区間と重複するため、加算はできません。</p>
+<h2>詳細版の補助計測</h2><table id="details"></table>
+</aside></div></section>
+<section id="mini" hidden><h2>4か所の時刻だけを記録した追加確認</h2><div id="thin"></div></section>
+<section><h2>前回の gate 解放が終わるタイミングと往復時間</h2>
+<div style="overflow-x:auto"><table id="patterns"></table></div>
+<p class="hint">同じ試行を解放終了の時点で分類した平均値（µs）。この分類は観測された順序を示します。解放を遅らせた場合の効果を予測するものではありません。</p></section>
+<section id="sample"><h2>個別の往復と gate 解放の重なり　<span class="hint">64 B の全試行</span></h2>
+<div class="row"><button id="prev">前</button><input type="range" id="index" min="0" value="0" aria-label="試行番号"><button id="next">次</button><span id="which"></span></div>
+<div id="trace"></div><p class="hint">横軸は選んだ1往復。上下の帯はサーバーで返信用・経路用 gate の参照を解放していた区間です。表示範囲外は切り取っています。色帯にカーソルを置くと区間名と時間を表示します。</p></section>
+<p class="hint">1クライアントと1サーバーの連続 echo。最初の32回を除き、各起動でサイズごとに128回記録。区間の値はスケジューリングや他スレッドの処理を含む経過時間です。記録用の出力は全測定の後に行います。</p></main>
+<script>
+const d=/*RESULTS*/, el=id=>document.getElementById(id), names=Object.values(d.labels), keys=Object.keys(d.labels);
+const colors=['#8192ae','#6889b8','#96a7c6','#497399','#7c98b0','#00776e','#8394a2','#b2bfca','#708d9d','#497399','#7c98b0','#738fbb','#00776e','#7381a0','#9caab2'];
+const num=x=>Number(x).toFixed(2), pct=x=>(100*x).toFixed(1)+'%',sel=(k,m=el('mode').value)=>d[k].find(r=>r.cpu==el('cpu').value && r.bytes==el('size').value && r.mode==m);
+function options(id,field,suffix,initial){el(id).innerHTML=[...new Set(d.stages.map(x=>x[field]))].map(x=>'<option value="'+x+'">'+x+suffix+'</option>').join('');el(id).value=initial}
+options('cpu','cpu',' vCPU','1');options('size','bytes',' B','64');
+const sum=a=>a.reduce((x,y)=>x+y,0);
+function bar(vals){return '<div class="bar">'+vals.map((v,i)=>'<span title="'+names[i]+'　'+num(v)+' µs" style="width:'+v/sum(vals)*100+'%;background:'+colors[i]+'"></span>').join('')+'</div>'}
+function draw(){
+const a=sel('stages'),s=sel('overlap'),c=sel('latency','control'),m=sel('latency'),b=sel('details','detail');
+el('metrics').innerHTML=[['通常版 p50',num(c.p50)+' µs'],['計測版 平均',num(a.total)+' µs'],['引き渡し2区間の合計',num(s.combined)+' µs'],['往復に占める割合',pct(s.combined/a.total)]].map(([k,v],i)=>'<div>'+k+'<b class="'+(i>1?'accent':'')+'">'+v+'</b></div>').join('');
+el('summary').textContent=m.count+'回起動・計測版 '+a.count+' 往復。直接返信の成立率 '+pct(s.direct)+'。';
+el('stack').innerHTML=bar(keys.map(k=>+a[k]));
+el('stages').innerHTML='<tr><th>区間</th><th>µs</th><th>割合</th></tr>'+keys.map((k,i)=>'<tr class="'+([5,12].includes(i)?'highlight':'')+'"><td><i style="background:'+colors[i]+'"></i>'+names[i]+'</td><td>'+num(a[k])+'</td><td>'+pct(a[k]/a.total)+'</td></tr>').join('');
+el('latency').innerHTML='<tr><th>条件</th><th>p50</th><th>p99</th></tr>'+['control','light','detail','raw'].map((k,i)=>{const r=sel('latency',k);return r?'<tr><td>'+['通常版','主要点のみ','詳細計測','素の IPC'][i]+'</td><td>'+num(r.p50)+'</td><td>'+num(r.p99)+'</td></tr>':''}).join('');
+el('overlap').textContent='前回の返信用・経路用 gate の解放が、今回の要求をサーバーへ引き渡す区間で終わった割合は '+pct(s.previous_end_in_handoff)+'。その区間と前回の解放が重なった時間は全往復平均で '+num(s.prior_handoff_overlap)+' µs。';
+el('details').innerHTML=[['クライアントの2回の入口ロック','entry_lock'],['サーバー受信後のロック等','server_lock'],['クライアントの応答取り出し時の破棄','pop'],['削除 IRQ 処理','irq_service'],['サーバーの返信用・経路用 gate 解放','gate_reset']].map(([k,v])=>'<tr><td>'+k+'</td><td>'+num(b[v])+' µs</td></tr>').join('');
+const mini=d.minimal.find(r=>r.bytes===a.bytes && a.cpu==='1');el('mini').hidden=!mini;
+if(mini) el('thin').textContent='別の対照試験で、通常版 p50 は '+num(mini.control_p50)+' µs、記録版は '+num(mini.minimal_p50)+' µs。記録版の平均 '+num(mini.total)+' µs のうち、要求の引き渡し '+num(mini.handoff)+' µs と返信後の再開 '+num(mini.resume)+' µs の合計は '+num(mini.combined)+' µs（'+pct(mini.share)+'）でした。';
+el('patterns').innerHTML='<tr><th>解放終了</th><th>件数</th><th>要求の引き渡し</th><th>返信後の再開</th><th>往復全体</th></tr>'+d.scheduling.filter(r=>r.cpu===a.cpu&&r.bytes===a.bytes&&r.mode===a.mode).map(r=>'<tr><td>'+(r.prior==='1'?'今回の要求の引き渡し中':'それ以外')+'</td><td>'+r.count+'</td><td>'+num(r.handoff)+'</td><td>'+num(r.resume)+'</td><td>'+num(r.total)+'</td></tr>').join('');
+el('sample').hidden=a.bytes!=='64';el('index').value=0;trace()
+}
+function trace(){
+const list=d.examples[el('cpu').value+el('mode').value],idx=el('index');idx.max=list.length-1;
+const [run,i,...vals]=list[idx.value], [x,y,z,w]=vals.splice(keys.length), total=sum(vals);
+el('which').textContent='起動 '+run+'　試行 '+(i+1)+'　'+num(total)+' µs';
+const cut=t=>Math.min(100,Math.max(0,100*t/total));
+function stripe(a,b){return '<div class="rail"><span style="left:'+cut(a)+'%;width:'+(cut(b)-cut(a))+'%"></span></div>'}
+el('trace').innerHTML='前回の解放　'+num(x)+' 〜 '+num(y)+' µs'+stripe(x,y)+bar(vals)+stripe(z,w)+'今回の解放　'+num(z)+' 〜 '+num(w)+' µs'
+}
+['cpu','size','mode'].forEach(k=>el(k).onchange=draw);el('index').oninput=trace;
+el('prev').onclick=()=>{el('index').stepDown();trace()};el('next').onclick=()=>{el('index').stepUp();trace()};draw()
+</script></html>

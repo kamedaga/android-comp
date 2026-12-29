@@ -3,10 +3,20 @@
 #include <l4/sys/vcon.h>
 #include <algorithm>
 #include <cerrno>
+#include <string_view>
 
 namespace Capcomp {
-bool compact_android_log = false;
+Log_mode android_log_mode = Log_mode::Full;
 namespace {
+// シリアル出力は同期 IPC。起動経過の表示に不要なログは整形前に除外する。
+bool boot_tag(std::string_view tag, unsigned priority)
+{
+    return tag == "AndroidRuntime" || tag == "Zygote" || tag == "SystemServer"
+        || tag == "PackageManager" || tag == "ActivityManager" || tag == "ActivityTaskManager"
+        || tag == "SurfaceFlinger" || tag == "Choreographer" || tag == "HWUI"
+        || (tag == "SystemServiceManager" && priority >= 5);
+}
+
 // 同じサービスへの再接続が複数のスレッドから続く。直前の一行だけでなく、
 // Taskごとに少数のメッセージを覚え、同文の再出力時に省略件数を添える。
 bool repeated(std::string &line)
@@ -47,11 +57,8 @@ bool repeated(std::string &line)
 long send_log(L4::Cap<L4::Vcon> log, std::string const &line, size_t total)
 {
     static pthread_mutex_t output = PTHREAD_MUTEX_INITIALIZER;
-    runtime_unlock();
-    if (int error = pthread_mutex_lock(&output)) {
-        runtime_lock();
+    if (int error = pthread_mutex_lock(&output))
         return -error;
-    }
     long result = total;
     for (size_t i = 0; i < line.size();) {
         size_t chunk = std::min<size_t>(L4_VCON_WRITE_SIZE, line.size() - i);
@@ -63,7 +70,6 @@ long send_log(L4::Cap<L4::Vcon> log, std::string const &line, size_t total)
         i += n;
     }
     pthread_mutex_unlock(&output);
-    runtime_lock();
     return result;
 }
 }
@@ -82,6 +88,8 @@ long write_android_log(L4::Cap<L4::Vcon> log, Io_vector const *vectors, size_t c
     for (size_t i = 0; i < count; ++i)
         if (vectors[i].size)
             packet.append(reinterpret_cast<char const *>(vectors[i].base), vectors[i].size);
+    // ゲストのデータは退避済み。整形・重複判定・Vcon出力を他のsyscallから独立させる。
+    State_release unlock;
     // main, radio, system, crashのテキスト形式だけを扱う。
     if (packet[0] != 0 && packet[0] != 1 && packet[0] != 3 && packet[0] != 4)
         return -EOPNOTSUPP;
@@ -90,12 +98,17 @@ long write_android_log(L4::Cap<L4::Vcon> log, Io_vector const *vectors, size_t c
         return -EINVAL;
     unsigned priority = static_cast<unsigned char>(packet[Header]);
     // crashバッファとFatalは、簡略表示でもスタックトレースを含めて残す。
-    bool compact = compact_android_log && packet[0] != 4 && priority < 7;
+    bool compact = android_log_mode != Log_mode::Full && packet[0] != 4 && priority < 7;
     if (compact && (priority == 2 || priority == 3))
+        return total;
+    std::string_view tag(packet.data() + Header + 1, end - Header - 1);
+    if (compact && android_log_mode == Log_mode::Boot && !boot_tag(tag, priority))
         return total;
     std::string line;
     line += priority < 8 ? "??VDIWEF"[priority] : '?';
-    line += "/" + packet.substr(Header + 1, end - Header - 1) + ": ";
+    line += '/';
+    line += tag;
+    line += ": ";
     line += packet.c_str() + end + 1;
     if (compact) {
         auto newline = line.find('\n');
@@ -105,7 +118,12 @@ long write_android_log(L4::Cap<L4::Vcon> log, Io_vector const *vectors, size_t c
             if (more)
                 line += " [...]";
         }
-        if (repeated(line))
+        static pthread_mutex_t history = PTHREAD_MUTEX_INITIALIZER;
+        if (int error = pthread_mutex_lock(&history))
+            return -error;
+        bool skip = repeated(line);
+        pthread_mutex_unlock(&history);
+        if (skip)
             return total;
     }
     if (line.back() != '\n')

@@ -1,4 +1,4 @@
-#include "binder_objects.h"
+#include "binder_device.h"
 #include <l4/re/env>
 #include <algorithm>
 #include <cerrno>
@@ -7,7 +7,8 @@ namespace Capcomp {
 namespace {
 constexpr uint64_t Node_base = 0x424e4f4400000000ULL;
 uint64_t next_node = Node_base;
-constexpr size_t Max_handles = 1024;
+// 複数アプリのウィンドウとサービスを同時に保持する。表は使用した分だけ伸ばす。
+constexpr size_t Max_handles = 4096;
 
 constexpr uint32_t Br_increfs = 0x80107207, Br_acquire = 0x80107208;
 constexpr uint32_t Br_release = 0x80107209, Br_decrefs = 0x8010720a;
@@ -96,8 +97,13 @@ L4Re::Util::Unique_cap<L4::Ipc_gate> take_gate(Binder_objects &objects, size_t i
 
 void Binder_ref::collect()
 {
-    if (!has_strong())
-        strong_gate.reset();
+    if (!has_strong()) {
+        transfer.reset();
+        if (strong_gate.is_valid()) {
+            strong_gate.reset();
+            ++generation;
+        }
+    }
     if (!has_weak()) {
         weak_gate.reset();
         owner = 0;
@@ -276,8 +282,10 @@ long Binder_objects::import_object(Binder_flat_object &object, l4_umword_t const
         && !same_gate(ref.strong_gate.get(), strong_gate.get())))
         return -EINVAL;
     if (strong) {
-        if (!ref.has_strong())
+        if (!ref.has_strong()) {
             ref.strong_gate = std::move(strong_gate);
+            ++ref.generation;
+        }
         ++ref.buffer_strong;
     } else
         ++ref.buffer_weak;
@@ -356,13 +364,21 @@ void Binder_node::announce(bool acquire, std::vector<unsigned char> &events)
     }
 }
 
-void Binder_objects::refresh(std::vector<unsigned char> &returned)
+void Binder_device::refresh(Binder::Events &returned)
 {
     // IPC中の未公開gateは、まだ相手側の参照数に反映されていない。
-    if (publishing)
+    if (objects.publishing)
         return;
+    release_pending = false;
+    auto &nodes = objects.nodes;
     for (auto &node : nodes) {
         bool strong = gate_referenced(node.strong) || node.buffer_strong;
+        // 送信直後に最後のhandleを閉じても、受理済みのonewayの宛先は
+        // BC_FREE_BUFFERまで生かす。通常はgateの参照があるので走査しない。
+        if (!strong && node.strong_announced && pending_oneway(node.label)) {
+            strong = true;
+            release_pending = true;
+        }
         bool weak = gate_referenced(node.weak) || node.buffer_weak || strong;
         if (weak)
             node.announce(strong, returned);

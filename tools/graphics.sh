@@ -32,6 +32,13 @@ if [[ ! -f source/.ready ]]; then
     tar xJf mesa.tar.xz -C source --strip-components=1
     touch source/.ready
 fi
+# ranchu が WRAP_HANDLE で作るプレビュー画像は stride が 0 で届く。
+# このビルドの Mapper は stride == width の RGBA だけを受け付ける (Layout::valid_plane)。
+platform=source/src/egl/drivers/dri2/platform_android.c
+if grep -qF '.pixel_stride = buf->stride,' "$platform"; then
+    sed -i 's/\.pixel_stride = buf->stride,/.pixel_stride = buf->stride ? buf->stride : buf->width,/' "$platform"
+fi
+grep -qF '.pixel_stride = buf->stride ? buf->stride : buf->width,' "$platform"
 # libdrmが参照する、仮想PCIバス上の一台分の属性。
 printf 'PCI_SLOT_NAME=0000:00:01.0\n' >"$dest"/pci-event
 printf 'DEVNAME=dri/card0\n' >"$dest"/card-event

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Android 起動時の CPU 負荷 | capcomp</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#163049;background:#f2f5f7;font:14px/1.55 "Noto Sans CJK JP",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1480px;margin:auto;padding:30px 4%}header,.bar,.filters,.scale{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}small,p,.scale,.key{color:#50687b;font-size:12px}
+h1,h2,p{margin:0}h1{font-size:clamp(22px,2.4vw,32px);letter-spacing:.015em}h2{font-size:18px}
+.tag{font:bold 12px monospace;letter-spacing:.14em;color:#087769;margin-bottom:5px}
+section,article{background:white;border:1px solid #dce5ea;border-radius:13px;padding:18px 22px;margin:16px 0}
+.cards{display:flex;gap:12px;flex-wrap:wrap;margin-top:22px}article{flex:1;min-width:200px;margin:0}
+article b{font:600 29px/1.6 system-ui;display:block}article:first-child{background:#103652;color:white}article:first-child small{color:#c9e1ed}
+select,input,button{font:inherit;font-size:13px;padding:7px 10px;border:1px solid #c7d5df;border-radius:7px;background:#fff;color:inherit;max-width:100%}
+select,button,summary{cursor:pointer}button:hover{background:#e6f6f3}input{width:225px}
+.scale span{width:96px;height:9px;border-radius:3px;background:linear-gradient(90deg,#eef4f5,#83d7c8,#169489,#154060)}
+#threadscale{background:linear-gradient(90deg,#eef4f5,#fbd38e,#e67f41,#a43b36)}
+#plot{margin:12px 0}.row{display:grid;grid-template-columns:clamp(195px,21vw,312px) 1fr 85px;align-items:center;column-gap:14px;font-size:13px}
+.row>div:first-child{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.row>div:last-child{text-align:right;font:600 13px monospace}
+.row small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
+#list{max-height:580px;overflow-y:auto;scrollbar-width:thin;scrollbar-gutter:stable}
+#plot,#threadAxis{padding-right:9px}
+#list .row{height:46px;border-bottom:1px solid #edf1f3}#list .row:hover{background:#f5f9fb}
+.axis{position:relative;height:27px;font:11px monospace;color:#597289}
+.axis span{position:absolute;top:6px;white-space:nowrap}
+canvas{display:block;width:100%;height:30px;cursor:crosshair;margin:2px 0}
+.key,.filters{margin:12px 0}.key{display:flex;flex-wrap:wrap;gap:8px 24px}.key b{color:#144561}
+#tip{position:fixed;background:#102f46;color:white;pointer-events:none;padding:9px 14px;border-radius:6px;box-shadow:0 4px 9px #10365220;font:13px/1.6 monospace;white-space:pre-line;z-index:2}
+#threads[hidden],#tip[hidden]{display:none}.hint{padding:10px 12px;background:#eff7f6;border-radius:6px;color:#195650}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #e4eaef;padding:8px;text-align:right}td:first-child,th:first-child{text-align:left}
+details{margin:16px 0}details p{margin:8px 0}summary{font-weight:bold}
+@media(max-width:700px){main{padding:15px 10px}article{min-width:140px;padding:12px}article b{font-size:21px}section{padding:14px 10px}.row{grid-template-columns:115px 1fr 53px;column-gap:6px;font-size:11px}.row>div:last-child{font-size:11px}.axis{font-size:9px}td,th{padding:4px;font-size:11px}}
+</style>
+<main>
+<header><div><div class="tag">CAPCOMP  /  CPU PROFILE</div><h1>Android 起動時の CPU 負荷</h1>
+<p>Android 16　·　KVM　·　6 vCPU　·　10 GiB　·　VM 起動から Launcher3 の初回表示まで</p></div>
+<select id="run" aria-label="測定回"></select></header>
+<div class="cards" id="cards"></div>
+<section>
+<div class="bar"><h2>CPU ごとの稼働率</h2>
+<select id="mode" aria-label="指標"><option value="busy">ゲストの非アイドル率</option><option value="run">ホストの vCPU 実行率</option><option value="wait">ホストの vCPU 実行待ち率</option><option value="tracked">登録 CPU 別のスレッド実行時間</option></select>
+<div class="scale">0% <span></span> 100%</div></div>
+<div id="plot"></div><div id="phases" class="key"></div>
+<p class="hint" id="caption"></p>
+</section>
+<section id="threads">
+<div class="bar"><h2>スレッド別の実行時間 <small id="count"></small></h2><div class="scale">0 ms <span id="threadscale"></span> 500 ms / 区間</div></div>
+<div class="filters"><input type="search" id="search" placeholder="プロセス名、スレッド名、TID" aria-label="検索">
+<select id="cpu" aria-label="登録時の CPU"><option value="">全 CPU</option></select>
+<select id="order" aria-label="並び順"><option value="total">実行時間順</option><option value="start">登録順</option><option value="peak">ピーク順</option></select>
+<button id="clear">解除</button></div>
+<div id="threadAxis"></div><div id="list"></div>
+<p id="note"></p></section>
+<section id="moe" hidden><h2>CPU 0 の内訳を調べる追加測定</h2>
+<p>各時点で別々の通常版 VM を一度だけ停止し、Fiasco の JDB からルートタスク moe の累積実行時間を取得しました。上のグラフとは別の起動です。</p>
+<table><thead><tr><th>停止の目安</th><th>起動からの経過</th><th>CPU</th><th>moe の累積時間</th></tr></thead><tbody id="snap"></tbody></table></section>
+<section><h2>起動時間の比較</h2><p>各構成の中央値。vCPU 実行時間はホストで観測した 6 本の合計です。</p>
+<table><thead><tr><th>構成</th><th>回数</th><th>ホーム表示</th><th>最短 ～ 最長</th><th>vCPU 合計</th></tr></thead><tbody id="summary"></tbody></table>
+<details><summary>測定方法と制約</summary>
+<p>ゲストは L4Re の idle_time と stats_time の差分を使用。目標 250 ms 間隔の実測値を TSC とホストの同期ログで対応付け、時間の重なりで 500 ms ごとに按分しています。最終区間は表示時刻で打ち切ります。灰色は対象期間外です。タイマの粒度による微小な範囲外の値は表示時に 0〜100% に収めています。セルにカーソルを合わせると値を確認できます。</p>
+<p>スレッドの CPU は登録時点の APIC ID です。移動履歴やゲストの実行待ちは取得していません。初回のカウンタには登録直前の処理も含まれます。名称は最後に取得した短縮名またはサービス名です。補助スレッドには Linux TID がありません。L4Re の基盤タスクや独立ドライバなどは個別計測の対象外です。</p>
+<p>ホストは KVM の vCPU 各スレッドの schedstat を約 100 ms ごとに取得。VM exit などを含みます。描画や I/O 専用のホストスレッドは除外しています。Linux は Android Emulator、L4Re は QEMU を使用し、描画経路や初期化処理が異なります。初期ログのまとめ出力がある Linux はホーム表示のみを示します。</p>
+</details></section>
+<div id="tip" hidden></div>
+</main>
+<script>
+const {runs,step,snapshots}=/*DATA*/;
+const el=id=>document.getElementById(id), sum=a=>a.reduce((x,y)=>x+y,0);
+const number=(n,d=2)=>n.toFixed(d), pct=n=>number(n*100,1)+'%', seconds=n=>number(n)+' s';
+const median=a=>{a.sort((x,y)=>x-y);return (a[Math.floor(a.length/2)]+a[Math.floor((a.length-1)/2)])/2};
+const groups={sample:'L4Re 計測版',control:'L4Re 通常版',linux:'Linux Android'};
+const group=r=>r.threads?'sample':r.name.startsWith('linux')?'linux':'control';
+let r,mode;
+for(const point of snapshots){
+ el('moe').hidden=false;
+ const row=el('snap').insertRow();
+ for(const value of [point.stage,seconds(point.trigger_s),point.cpu,seconds(point.moe_s)])row.insertCell().textContent=value;
+}
+for(const [type,title] of Object.entries(groups)){
+ const items=runs.filter(x=>group(x)===type);
+ if(!items.length)continue;
+ const times=items.map(x=>x.home),mid=median(times);
+ for(const x of items){
+   const option=new Option(title+'  ·  '+x.name+'  /  '+seconds(x.home),x.name);
+   el('run').add(option);
+   if(type==='sample'&&x.home===mid)option.selected=true;
+ }
+ const row=el('summary').insertRow();
+ for(const s of [title,items.length,seconds(mid),number(times[0])+' ～ '+seconds(times.at(-1)),seconds(median(items.map(x=>sum(x.run.map(sum)))))])row.insertCell().textContent=s;
+}
+for(let c=0;c<6;c++)el('cpu').add(new Option('CPU '+c,c));
+const cool=['#eef4f5','#bcebe2','#83d7c8','#47b6a9','#169489','#106d77','#154060'];
+const warm=['#eef4f5','#ffeace','#fbd38e','#f2ac5f','#e67f41','#cc5631','#a43b36'];
+function div(cls,text){
+ const n=document.createElement('div');n.className=cls;n.textContent=text||'';return n;
+}
+function axis(target,left,right){
+ const row=div('row'),a=div('axis');
+ for(let n=0;n<r.home-1;n+=innerWidth<700?10:5){
+   const mark=document.createElement('span');mark.textContent=n+'s';mark.style.left=n/r.home*100+'%';a.append(mark);
+ }
+ row.append(div('key',left),a,div('',right));target.append(row);
+}
+function strip(target,title,detail,values,total,thread=false){
+ const row=div('row'),label=div('',title),canvas=document.createElement('canvas');
+ if(detail){const tag=document.createElement('small');tag.textContent=detail;label.append(tag)}
+ label.title=title+'  '+detail;row.append(label,canvas,div('',total));target.append(row);
+ const W=canvas.width=1400,H=canvas.height=44,ctx=canvas.getContext('2d');
+ const colors=thread?warm:cool;
+ for(const [i,v] of values.entries()){
+   const x=Math.round(i*step/r.home*W),end=Math.round((i*step+r.dur[i])/r.home*W);
+   ctx.fillStyle=v==null?'#dadfe4':colors[Math.ceil(Math.min(1,Math.max(0,v/(thread?step*1000:1)))**.75*6)];
+   ctx.fillRect(x,0,end-x-1,H);
+ }
+ ctx.fillStyle='#123c5660';
+ for(const t of group(r)==="linux"?[r.home]:Object.values(r.points))ctx.fillRect(t/r.home*W,0,1.5,H);
+ canvas.onmousemove=e=>{
+   const rect=canvas.getBoundingClientRect(),i=Math.min(values.length-1,Math.floor((e.clientX-rect.left)/rect.width*r.home/step));
+   const v=values[i],tip=el('tip');
+   tip.textContent=title+'  '+detail+'\n'+number(i*step)+' – '+seconds(i*step+r.dur[i])+'   '+(v==null?'対象外':thread?number(v,1)+' ms':pct(Math.max(0,Math.min(1,v))));
+   tip.hidden=false;tip.style.left=Math.max(0,Math.min(innerWidth-tip.offsetWidth-10,e.clientX+14))+'px';tip.style.top=(e.clientY>innerHeight-100?e.clientY-tip.offsetHeight-12:e.clientY+14)+'px';
+ };
+ canvas.onmouseleave=()=>el('tip').hidden=true;
+}
+function threads(){
+ if(!r.threads)return;
+ const c=el('cpu').value,q=el('search').value.trim().toLowerCase();
+ const list=r.threads.filter(t=>(!c||t.cpu==c)&&[t.process,t.name,t.tid,t.pid].join(' ').toLowerCase().includes(q));
+ if(el('order').value==='start')list.sort((a,b)=>a.start-b.start);
+ if(el('order').value==='peak')list.sort((a,b)=>Math.max(...b.v)-Math.max(...a.v));
+ el('count').textContent=list.length+' / '+r.threads.length+' 件';
+ el('list').replaceChildren();el('list').scrollTop=0;
+ for(const t of list){
+   const label=t.process+'  ·  '+t.name;
+   const info='CPU '+t.cpu+'  /  '+(t.tid?'PID '+t.pid+'  TID '+t.tid:'補助')+'  #'+t.id+(t.state==='lost'?'  末尾欠測':'');
+   strip(el('list'),label,info,t.v.map((v,i)=>i*step+r.dur[i]<=t.start||t.end&&i*step>=t.end?null:v),number(t.total,1),true);
+ }
+}
+function show(){
+ r=runs.find(x=>x.name===el('run').value);
+ for(const opt of el('mode').options)opt.disabled=!r.threads&&['busy','tracked'].includes(opt.value);
+ if(el('mode').selectedOptions[0].disabled)el('mode').value='run';
+ mode=el('mode').value;
+ const series=mode==='tracked'?r.run.map((_,c)=>r.dur.map((_,i)=>sum(r.threads.filter(t=>t.cpu===c).map(t=>t.v[i]))/1000)):r[mode];
+ const cover=series.map((_,c)=>mode==='busy'?r.coverage[c]:r.dur);
+ const means=series.map((a,c)=>sum(a)/sum(cover[c]));
+ const peak=means.indexOf(Math.max(...means));
+ const cards=[['ホーム表示',seconds(r.home),'Launcher3 / Displayed'],['最も高い CPU',pct(means[peak]),'CPU '+peak+' の区間平均'],['6 CPU 平均',pct(sum(means)/6),'測定対象の全区間'],['ホスト vCPU 合計',seconds(sum(r.run.map(sum))),'実行待ち '+number(sum(r.wait.map(sum))*1000,1)+' ms']];
+ el('cards').innerHTML=cards.map(([a,b,c])=>'<article><small>'+a+'</small><b>'+b+'</b><small>'+c+'</small></article>').join('');
+ el('plot').replaceChildren();axis(el('plot'),'経過時間  ·  0.5 秒ごと','平均');
+ series.forEach((a,c)=>strip(el('plot'),'CPU '+c,seconds(sum(a)),a.map((v,i)=>cover[c][i]>0?v/cover[c][i]:null),pct(means[c])));
+ el('phases').innerHTML=Object.entries(r.points).filter(([key])=>group(r)!=='linux'||key==='ホーム表示').map(([k,t])=>'<span>'+k+'　<b>'+seconds(t)+'</b></span>').join('');
+ el('caption').textContent={busy:'Fiasco のアイドル時間から推定。最初の測定は起動後 '+number(r.home-sum(cover[0]))+' 秒です。灰色は対象外です。',run:'ホスト上で各 vCPU スレッドが実行された時間の割合です。',wait:'ホストで実行可能な vCPU が CPU 割り当てを待った割合です。',tracked:'登録 CPU ごとに capcomp のスレッド時間を合算し、VM 起動からホーム表示までの時間で割っています。'}[mode];
+ el('threads').hidden=!r.threads;
+ if(r.threads){
+   el('threadAxis').replaceChildren();axis(el('threadAxis'),'プロセス  ·  最終スレッド名','合計 ms');
+   el('note').textContent='登録単位で集計。終了値の欠測 '+r.threads.filter(t=>t.state==='lost').length+' 件。同期ずれの P95 は '+number(r.jitter*1000,1)+' ms。サンプル間隔の中央値は '+number(r.period*1000,0)+' ms、最大 '+number(r.maxgap*1000,0)+' ms。';
+   threads();
+ }
+}
+el('run').onchange=()=>{el('mode').value='busy';show()};
+el('mode').onchange=show;
+for(const id of ['search','cpu','order'])el(id).oninput=threads;
+el('clear').onclick=()=>{el('search').value=el('cpu').value='';el('order').value='total';threads()};
+show();
+</script>
+</html>

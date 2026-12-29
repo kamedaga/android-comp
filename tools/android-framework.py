@@ -97,7 +97,11 @@ def package_platform_apps(archive, image):
         package_vintf(archive, product, "product")
         # ModuleInfoProviderはActivityManager起動時に製品側のモジュール一覧を参照する。
         # Launcher3の初期配置はIntentから決まる。解決先のAPKも製品イメージから渡す。
-        add_apps(product, "product/app", ("ModuleMetadata", "Camera2", "Gallery2", "messaging"))
+        add_apps(product, "product/app", (
+            "ModuleMetadata", "Camera2", "Gallery2", "messaging", "Calendar",
+            "DeskClock", "QuickSearchBox", "Browser2", "webview",
+        ))
+        add_apps(product, "product/priv-app", ("Contacts", "Dialer"))
     with partition(image, "system_ext", 923) as ext:
         package_vintf(archive, ext, "system_ext")
         from android_elf import package
@@ -125,6 +129,7 @@ def apex_version(path, name):
 
 apex_apps = {
     "permission": ("priv-app", "PermissionController"),
+    "mediaprovider": ("priv-app", "MediaProvider"),
     # AppOpsの権限表は心拍数などの権限定義をこのAPKから取得する。
     "healthfitness": ("priv-app", "HealthConnectController"),
     "extservices": ("priv-app", "ExtServices-sminus"),
@@ -228,7 +233,7 @@ def libraries():
 
     # dlopenで追加されるARTのライブラリは通常の依存木に現れない。
     pending = {
-        "app_process64", "libandroid.so", "libart.so", "libartpalette-system.so",
+        "app_process64", "libstdc++.so", "libandroid.so", "libart.so", "libartpalette-system.so",
         "libjavacore.so", "libopenjdk.so", "libopenjdkjvm.so", "libicu_jni.so",
         "libframework-connectivity-tiramisu-jni.so", "libjavacrypto.so",
     }
@@ -236,13 +241,16 @@ def libraries():
     pending.add("libandroid_servers.so")
     # ユーザーのロック解除時にAppSearchがSystem.loadLibraryで読み込む。
     pending.add("libicing.so")
+    # WebView の APK 内の libwebviewchromium.so が直接参照する公開 NDK ライブラリ。
+    pending.update({"libaaudio.so", "libmediandk.so"})
     # アプリのDEX読込みを通知されると、ArtJniが初めてlibartserviceを開く。
     pending.update({"libartservice.so", "libservice-wifi-jni.so", "libalarm_jni.so", "libservice-connectivity.so",
                     "libandroid_net_connectivity_com_android_net_module_util_jni.so"})
     pending.update(name for name in sources if name.startswith("libmainlinecronet."))
     pending.update({"libstats_jni.so", "libjnigraphics.so", "libcompiler_rt.so",
-                    "libmedia_jni.so", "libaudioeffect_jni.so", "librtp_jni.so",
-                    "libframework-connectivity-jni.so", "librs_jni.so", "libvintf_jni.so", "libsoundpool.so", "libwebviewchromium_loader.so"})
+                    "libdrmframework_jni.so", "libmedia_jni.so", "libaudioeffect_jni.so", "librtp_jni.so",
+                    "libframework-connectivity-jni.so", "librs_jni.so", "libvintf_jni.so", "libsoundpool.so", "libwebviewchromium_loader.so",
+                    "libwebviewchromium_plat_support.so"})
     sources["app_process64"] = (system, "/system/bin/app_process64")
     package_suspend(sources)
     package_apexd(dependencies(sources, {"apexd"}))
@@ -353,10 +361,16 @@ with tarfile.open(work / "framework.tar", "w", format=tarfile.USTAR_FORMAT) as a
     # SDKの初期設定アプリが使うWifiServiceは、vendorの機能宣言を見て起動する。
     path = "etc/permissions/android.hardware.wifi.xml"
     add_compressed(archive, "vendor/" + path, debugfs(cache / "vendor.ext4", "cat /" + path))
+    # ranchu の仮想背面カメラを PackageManager からも検出できるようにする。
+    add_bytes(archive, "vendor/etc/permissions/android.hardware.camera.xml",
+              b'<permissions><feature name="android.hardware.camera" />'
+              b'<feature name="android.hardware.camera.any" /></permissions>\n')
     # Launcher3はホーム表示後にウィジェットを列挙する。handheld_core_hardware.xmlの
     # 全機能を宣言すると未搭載のデバイスも有効になるため、必要な機能だけ公開する。
     add_bytes(archive, "vendor/etc/permissions/android.software.app_widgets.xml",
               b'<permissions><feature name="android.software.app_widgets" /></permissions>\n')
+    add_bytes(archive, "vendor/etc/permissions/android.software.webview.xml",
+              b'<permissions><feature name="android.software.webview" /></permissions>\n')
     # AndroidのDebugが読むLinux ABIの構成。ゲストに提供する機能だけを列挙する。
     config = b"CONFIG_64BIT=y\nCONFIG_X86_64=y\nCONFIG_MMU=y\nCONFIG_FUTEX=y\nCONFIG_EPOLL=y\nCONFIG_EVENTFD=y\n"
     add_bytes(archive, "proc/config.gz", gzip.compress(config, mtime=0))
@@ -369,6 +383,20 @@ with tarfile.open(work / "framework.tar", "w", format=tarfile.USTAR_FORMAT) as a
     # 本体は読取り専用ROMとして公開し、列挙用に名前だけを残す。
     add_bytes(archive, "system/framework/framework-res.apk.rom", b"")
     for path in ("etc/aconfig_flags.pb", "app/ExtShared/ExtShared.apk",
+                 "app/Stk/Stk.apk",
+                 "etc/llndk.libraries.txt",
+                 "etc/permissions/platform.xml",
+                 "framework/android.hidl.base-V1.0-java.jar", "framework/android.hidl.manager-V1.0-java.jar",
+                 "framework/android.test.mock.jar", "framework/android.test.runner.jar",
+                 "priv-app/CalendarProvider/CalendarProvider.apk",
+                 "priv-app/DocumentsUI/DocumentsUI.apk",
+                 "priv-app/ExternalStorageProvider/ExternalStorageProvider.apk",
+                 "priv-app/DownloadProvider/DownloadProvider.apk",
+                 "priv-app/Telecom/Telecom.apk",
+                 "priv-app/ContactsProvider/ContactsProvider.apk",
+                 "priv-app/TelephonyProvider/TelephonyProvider.apk",
+                 "etc/permissions/android.test.base.xml", "framework/android.test.base.jar",
+                 "etc/permissions/com.android.location.provider.xml",
                  "etc/permissions/org.apache.http.legacy.xml", "framework/org.apache.http.legacy.jar",
                  "priv-app/PackageInstaller/PackageInstaller.apk",
                  "priv-app/FusedLocation/FusedLocation.apk",

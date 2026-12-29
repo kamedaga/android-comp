@@ -1,0 +1,7 @@
+modaddr 0x01100000
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+entry gate_bench
+roottask moe --init=rom/gate-bench
+module l4re
+module gate-bench

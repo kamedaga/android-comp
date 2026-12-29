@@ -1,0 +1,45 @@
+--- a/binder.cc
++++ b/binder.cc
+@@ -40,6 +40,8 @@
+             append(out, call.response);
+         } else
+             append(out, call.result);
++        if (state.fixture_label == call.label)
++            state.fixture_reply = std::move(call.reply);
+         state.calls.pop_back();
+         return true;
+     }
+--- a/binder_device.h
++++ b/binder_device.h
+@@ -111,6 +111,9 @@
+ };
+ 
+ struct Looper {
++    // For the isolated single-peer echo only. No death or nested RPCs.
++    Owned_gate fixture_reply;
++    uint64_t fixture_label = 0;
+     bool entered = false, registered = false, waiting = false;
+     Owned_gate route;
+     uint64_t label = 0;
+--- a/binder_ipc.cc
++++ b/binder_ipc.cc
+@@ -1044,9 +1044,16 @@
+         call.label = next_label += 4;
+         call.depth = state.stack.size();
+         call.accepts_fds = transaction.flags & 0x10;
+-        long result = make_gate(device, call.reply, call.label, true);
+-        if (result < 0)
+-            return result;
++        if (transaction.code == 2 && state.fixture_reply.is_valid()) {
++            call.label = state.fixture_label;
++            call.reply = std::move(state.fixture_reply);
++        } else {
++            long result = make_gate(device, call.reply, call.label, transaction.code != 2);
++            if (result < 0)
++                return result;
++            if (transaction.code == 2)
++                state.fixture_label = call.label;
++        }
+         caps.push_back(call.reply.get());
+         caps.push_back(state.route.get());
+         if (!state.stack.empty())

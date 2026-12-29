@@ -18,6 +18,7 @@ return function(role, caps)
       caps.bcred_2_1000_3 = peer:m("rwsc")
       caps.linux_process = launch.policy.memory(8)
     elseif role == "delegated" then
+      caps.linux_process = launch.policy.memory(8) -- 同時に2つの同期要求を送る
       caps.bto_2 = peer:m("r")
       caps.linux_files = launch.files.namespace({fixture = rom("binder-linux")})
     elseif role == "fork" then

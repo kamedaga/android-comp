@@ -1,24 +1,16 @@
 #pragma once
 
+#include "binder_abi.h"
 #include "fd_transfer.h"
 #include <l4/sys/irq>
 #include <l4/sys/ipc.h>
 
 namespace Capcomp {
 
-struct Binder_flat_object {
-    uint32_t type, flags;
-    uint64_t pointer, cookie;
-};
-static_assert(sizeof(Binder_flat_object) == 24, "Linux amd64 flat_binder_object ABI");
-
-constexpr uint32_t Binder_local = 0x73622a85, Binder_weak_local = 0x77622a85;
-constexpr uint32_t Binder_remote = 0x73682a85, Binder_weak_remote = 0x77682a85;
-constexpr uint32_t Binder_fd = 0x66642a85, Binder_accept_fds = 0x100;
-// 画面更新は多数のレイヤーを一括で渡す。参照表は本文と一緒に送れるので、
-// 1回のIPCの上限ではなく、分割転送を結合した後の上限に合わせる。
-constexpr size_t Binder_max_items = 128;
-constexpr size_t Binder_max_objects = Binder_max_items;
+// 画面遷移では 64 参照だけで 128 個の gate を運ぶ。本文と認証用の
+// 権限も必要なので、分割転送の上限を Parcel のオブジェクト数と分ける。
+constexpr size_t Binder_max_objects = 128;
+constexpr size_t Binder_max_items = 2 * Binder_max_objects + Max_transfer_caps;
 constexpr uint64_t Binder_delete_label = 0x4244454c00000000ULL;
 
 struct Binder_node {
@@ -39,6 +31,8 @@ struct Binder_ref {
     L4Re::Util::Unique_cap<L4::Ipc_gate> weak_gate, strong_gate;
     uint32_t owner = 0;
     uint32_t strong = 0, weak = 0;
+    uint64_t generation = 0;
+    std::weak_ptr<Local_dataspace> transfer;
     unsigned buffer_strong = 0, buffer_weak = 0;
     bool has_strong() const { return strong || buffer_strong; }
     bool has_weak() const { return weak || buffer_weak || has_strong(); }
@@ -74,7 +68,6 @@ struct Binder_objects {
     void release_received(l4_msgtag_t tag, l4_umword_t const *words);
     bool release_buffer(Binder_holds &holds);
     long enable_notifications();
-    void refresh(std::vector<unsigned char> &returned);
 };
 
 }

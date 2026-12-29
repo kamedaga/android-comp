@@ -1,0 +1,19 @@
+modaddr 0x01100000
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+
+entry binder_bench
+roottask moe rom/bench.cfg
+module l4re
+module ned
+module bench.cfg
+module android-launcher
+module bench.lua
+module launcher.lua
+module policy.lua
+module files.lua
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module[nostrip] android-comp.so
+module[nostrip] binder-comp.so
+module[nostrip] binder-bench

@@ -12,13 +12,15 @@ network: launcher
 check-network: all network
 	bash tools/check-network.sh
 
-.PHONY: drivers system graphics android run
+.PHONY: drivers system graphics android run moe
+moe:
+	bash tools/moe.sh
 drivers:
 	bash tools/drivers.sh
 system:
 	bash tools/system.sh
 graphics: system
 	bash tools/graphics.sh
-android: all network drivers graphics
+android: all network drivers graphics moe
 run: android
 	bash tools/run.sh

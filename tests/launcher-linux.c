@@ -45,11 +45,33 @@ static void child(int writer)
     if (prop >= 0) close(prop);
     int client = connect_to("/dev/socket/zygote");
     CHECK((client >= 0) == writer);
+    int priority = 2;
     if (writer) {
+        CHECK(!syscall(SYS_sched_setscheduler, 0, 1, &priority));
+        priority = 0;
+        CHECK(!syscall(SYS_sched_setscheduler, 0, 0, &priority));
+        CHECK(syscall(SYS_setpriority, 0, getppid(), 5) < 0 && errno == ESRCH);
         CHECK(write(client, command, sizeof(command)-1) == sizeof(command)-1);
         unsigned char response[5];
         CHECK(read(client, response, 5) == 5 && !response[4]);
         close(client);
+        unsigned id = (unsigned)response[0] << 24 | (unsigned)response[1] << 16
+                      | (unsigned)response[2] << 8 | response[3];
+        int group = open("/dev/cpuctl/top-app/cgroup.procs", O_WRONLY);
+        char number[16];
+        int n = snprintf(number, sizeof(number), "%u", id);
+        CHECK(group >= 0 && write(group, number, n) == n && !close(group));
+        CHECK(!syscall(SYS_setpriority, 0, id, 5));
+    } else {
+        CHECK(syscall(SYS_sched_setscheduler, 0, 1, &priority) < 0 && errno == EPERM);
+        // Both children use UID 1000. Only the writer may change a sibling.
+        CHECK(syscall(SYS_setpriority, 0, getppid(), 5) < 0 && errno == ESRCH);
+        for (int i = 0; i < 200 && syscall(SYS_getpriority, 0, 0) != 15; ++i) usleep(10000);
+        CHECK(syscall(SYS_getpriority, 0, 0) == 15);
+        int group = open("/proc/self/cgroup", O_RDONLY);
+        char text[256] = {0};
+        CHECK(group >= 0 && read(group, text, sizeof(text) - 1) > 0 && !close(group));
+        CHECK(strstr(text, "1:cpu:/top-app\n"));
     }
     _exit(0);
 }
@@ -108,6 +130,7 @@ int main(int argc, char **argv)
     join(writer);
     join(app);
     CHECK(fork() < 0 && errno == EACCES);
+    puts("PASS: cross-task profile and priority.");
     puts("PASS: separate grants for same UID.");
     return 0;
 }

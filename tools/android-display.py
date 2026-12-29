@@ -19,7 +19,9 @@ with tarfile.open(work / 'display-vintf.tar', 'w', format=tarfile.USTAR_FORMAT) 
         "hw/android.hardware.audio.effect@7.0-impl.so",
         "hw/audio.primary.default.so", "hw/audio.r_submix.default.so",
     ], data_files=audio_config)
-    for service in ("mediametrics", "mediaserver"):
+    package("camhal", vendor, "/bin/hw/android.hardware.camera.provider.ranchu",
+            plugins=["libhardware.so", "libGLESv1_CM.so"])
+    for service in ("mediametrics", "mediaserver", "cameraserver"):
         package(service, system, "/system/bin/" + service,
                 [work / "android-image/os.statsd.apex.img", work / "android-image/i18n.apex.img"])
     package("audio", system, "/system/bin/audioserver", [work / "android-image/i18n.apex.img"],
@@ -48,6 +50,15 @@ with tarfile.open(work / 'display-vintf.tar', 'w', format=tarfile.USTAR_FORMAT) 
     (work / "gatekeeper.dirs").write_text("data/misc/gatekeeper\n")
     # ユーザー解除時にvold自身が各親の下に0.newを作り、準備後に0へ改名する。
     (work / "vold.dirs").write_text(
+        # voldがユーザー領域を準備するマウント先。アプリのRAM領域とは別に持つ。
+        "data/misc/vold/mnt/runtime/default\n"
+        "data/misc/vold/mnt/runtime/read\n"
+        "data/misc/vold/mnt/runtime/write\n"
+        "data/misc/vold/mnt/runtime/full\n"
+        "data/misc/vold/mnt/user\n"
+        "data/misc/vold/mnt/installer\n"
+        "data/misc/vold/mnt/pass_through\n"
+        "data/misc/vold/mnt/androidwritable\n"
         "data/media/0\ndata/misc/vold\ndata/system/users\ndata/misc/user\n"
         "data/misc/profiles/cur\ndata/misc/apexdata\n"
         "data/system_ce\ndata/misc_ce\ndata/user\ndata/data\ndata/vendor_ce\n"
@@ -66,7 +77,8 @@ with tarfile.open(work / 'display-vintf.tar', 'w', format=tarfile.USTAR_FORMAT) 
     with tarfile.open(work / 'vintf.tar') as base:
         for entry in base:
             archive.addfile(entry, base.extractfile(entry))
-    for name in ('hwc3.xml', 'android.hardware.graphics.gralloc.ranchu.xml'):
+    for name in ('hwc3.xml', 'android.hardware.graphics.gralloc.ranchu.xml',
+                 'android.hardware.camera.provider.ranchu.xml'):
         path = '/etc/vintf/manifest/' + name
         data = read(vendor, path)
         if 'gralloc' in name:

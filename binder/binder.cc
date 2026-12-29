@@ -1,5 +1,5 @@
-#include "binder_device.h"
-#include "control.h"
+#include "binder_priority.h"
+#include "execution.h"
 #include "lifecycle.h"
 #include <l4/re/env>
 #include <cerrno>
@@ -7,52 +7,11 @@
 
 namespace Capcomp {
 using namespace Binder;
-namespace {
-template<typename T>
-bool read_guest(Address_space const &space, uintptr_t address, T &value)
-{
-    if (!space.readable(address, sizeof(value)))
-        return false;
-    std::memcpy(&value, reinterpret_cast<void const *>(address), sizeof(value));
-    return true;
-}
 
-template<typename T>
-bool write_guest(Address_space const &space, uintptr_t address, T const &value)
+// 通常キュー、直接受信、onewayリングでBRイベントと処理中の要求を同じ順序で更新する。
+void Binder::deliver_request(Binder_device &device, uint32_t tid, Looper &state, Request &&request, bool general)
 {
-    if (!space.writable(address, sizeof(value)))
-        return false;
-    std::memcpy(reinterpret_cast<void *>(address), &value, sizeof(value));
-    return true;
-}
-
-bool deliver(Binder_device &device, uint32_t tid)
-{
-    auto &state = device.threads[tid];
     auto &out = state.events;
-    if (!out.empty())
-        return true;
-    if (state.awaiting() && state.calls.back().result) {
-        auto &call = state.calls.back();
-        if (call.result == Br_reply) {
-            append(out, Br_complete);
-            append(out, Br_reply);
-            append(out, call.response);
-        } else
-            append(out, call.result);
-        state.calls.pop_back();
-        return true;
-    }
-    bool general = !state.awaiting() && state.stack.empty();
-    if (general && !device.notices.empty()) {
-        out.swap(device.notices);
-        return true;
-    }
-    auto found = std::find_if(device.queue.begin(), device.queue.end(), [&](auto const &request) {
-        return (request.destination || (general && state.entered)) && device.available(request, tid);
-    });
-    if (found == device.queue.end())
-        return false;
     if (general && !device.spawn_pending && device.max_threads) {
         unsigned registered = 0, idle = 0;
         for (auto &entry : device.threads) {
@@ -64,52 +23,97 @@ bool deliver(Binder_device &device, uint32_t tid)
             append(out, Br_spawn);
         }
     }
-    append(out, found->secctx ? Br_transaction_secctx : Br_transaction);
-    append(out, found->data);
-    if (found->secctx)
-        append(out, found->secctx);
+    append(out, request.secctx ? Br_transaction_secctx : Br_transaction);
+    append(out, request.data);
+    if (request.secctx)
+        append(out, request.secctx);
     // 同じnodeの次のonewayは、先行bufferのBC_FREE_BUFFERで配送可能になる。
-    if (found->data.flags & One_way)
-        device.slots.at(found->data.data).active_oneway = found->node;
-    else
-        state.stack.push_back(std::move(*found));
+    if (request.data.flags & One_way) {
+        if (auto slot = device.find_slot(request.data.data))
+            slot->active_oneway = request.node;
+    } else
+        state.stack.push_back(std::move(request));
+}
+
+namespace {
+bool deliver_next(Process_state &process, Binder_device &device, uint32_t tid, Looper &state)
+{
+    auto &out = state.events;
+    if (state.awaiting() && state.calls.back().result) {
+        auto &call = state.calls.back();
+        if (call.result == Br_reply) {
+            append(out, Br_complete);
+            append(out, Br_reply);
+            append(out, call.response);
+        } else
+            append(out, call.result);
+        if (call.channel)
+            call.channel->sync_busy = false;
+        state.calls.pop_back();
+        return true;
+    }
+    bool general = !state.awaiting() && state.stack.empty();
+    if (general && !device.notices.empty()) {
+        if (out.empty())
+            out.swap(device.notices);
+        else {
+            out.insert(out.end(), device.notices.begin(), device.notices.end());
+            device.notices.clear();
+        }
+        return true;
+    }
+    auto found = std::find_if(device.queue.begin(), device.queue.end(), [&](auto const &request) {
+        return (request.destination || (general && state.entered)) && device.available(request, tid);
+    });
+    if (found == device.queue.end()) {
+        if (general && state.entered && deliver_from_rings(process, device, tid, state))
+            return true;
+        return false;
+    }
+    deliver_request(device, tid, state, std::move(*found), general);
     device.queue.erase(found);
     return true;
 }
 
-long handle_command(Thread_state &thread, Binder_device &device, uint32_t command,
-                    uintptr_t argument, size_t remaining, size_t &consumed)
+bool deliver(Process_state &process, Binder_device &device, uint32_t tid, Looper &state)
 {
-    auto &space = *thread.process->address_space;
-    auto &state = device.threads[thread.tid];
-    consumed = sizeof(command) + ((command >> 16) & 0x3fff);
-    if (consumed > remaining)
-        return -EINVAL;
+    if (!state.events.empty())
+        return true;
+    return deliver_next(process, device, tid, state);
+}
+
+// IPC前に退避したコマンドの引数。ゲストのバッファを待機後まで参照しない。
+template<typename T>
+void read_argument(unsigned char const *argument, T &value)
+{
+    std::memcpy(&value, argument, sizeof(value));
+}
+
+long handle_command(Thread_state &thread, Binder_device &device, Looper &state, uint32_t command,
+                    unsigned char const *argument, bool wait_after)
+{
     switch (command) {
     case Bc_transaction_sg:
     case Bc_reply_sg:
     case Bc_transaction:
     case Bc_reply: {
         uint64_t extra = 0;
-        if ((command == Bc_transaction_sg || command == Bc_reply_sg)
-            && !read_guest(space, argument + sizeof(Transaction), extra))
-            return -EFAULT;
+        if (command == Bc_transaction_sg || command == Bc_reply_sg)
+            read_argument(argument + sizeof(Transaction), extra);
         Transaction transaction;
-        if (!read_guest(space, argument, transaction))
-            return -EFAULT;
+        read_argument(argument, transaction);
         return command == Bc_transaction || command == Bc_transaction_sg
-            ? transact(thread, device, transaction, extra)
+            ? transact(thread, device, transaction, extra, wait_after)
             : reply_transaction(thread, device, transaction, extra);
     }
     case Bc_free: {
         uint64_t address;
-        if (!read_guest(space, argument, address))
-            return -EFAULT;
-        auto slot = device.slots.find(address);
-        if (slot == device.slots.end())
+        read_argument(argument, address);
+        auto slot = std::lower_bound(device.slots.begin(), device.slots.end(), address,
+            [](auto const &entry, uintptr_t key) { return entry.first < key; });
+        if (slot == device.slots.end() || slot->first != address)
             return -EINVAL;
-        if (device.objects.release_buffer(slot->second.holds))
-            device.objects.refresh(device.notices);
+        bool refresh = device.objects.release_buffer(slot->second.holds);
         // FDAのfdは受信バッファに属する。先にcloseされて番号が再利用された場合は残す。
         if (auto table = device.files.lock())
             for (auto token : slot->second.borrowed)
@@ -119,8 +123,19 @@ long handle_command(Thread_state &thread, Binder_device &device, uint32_t comman
             std::memset(device.alias.data + (address - device.address), 0, slot->second.bytes);
         bool resume = slot->second.active_oneway;
         device.slots.erase(slot);
-        if (resume || !device.notices.empty())
+        if (refresh || (resume && device.release_pending))
+            device.refresh(device.notices);
+        if (device.rings_blocked) {
+            for (auto &ch : device.server_channels)
+                if (ch)
+                    ch->needs_buffer = false;
+            device.rings_blocked = false;
+            resume = true;
+        }
+        if (!device.notices.empty())
             device.wake();
+        else if (resume)
+            device.wake_if_waiters(thread.tid);
         return 0;
     }
     case Bc_watch:
@@ -129,12 +144,10 @@ long handle_command(Thread_state &thread, Binder_device &device, uint32_t comman
         uint32_t handle = 0;
         uint64_t cookie;
         if (command != Bc_done) {
-            if (!read_guest(space, argument, handle))
-                return -EFAULT;
+            read_argument(argument, handle);
             argument += sizeof(handle);
         }
-        if (!read_guest(space, argument, cookie))
-            return -EFAULT;
+        read_argument(argument, cookie);
         return death_command(device, command, handle, cookie);
     }
     case Bc_increfs:
@@ -142,8 +155,7 @@ long handle_command(Thread_state &thread, Binder_device &device, uint32_t comman
     case Bc_release:
     case Bc_decrefs: {
         uint32_t handle;
-        if (!read_guest(space, argument, handle))
-            return -EFAULT;
+        read_argument(argument, handle);
         if (handle)
             return device.objects.change_ref(handle, command == Bc_acquire || command == Bc_release,
                                              command == Bc_acquire || command == Bc_increfs);
@@ -164,11 +176,10 @@ long handle_command(Thread_state &thread, Binder_device &device, uint32_t comman
     case Bc_increfs_done:
     case Bc_acquire_done: {
         uint64_t values[2];
-        if (!read_guest(space, argument, values))
-            return -EFAULT;
+        read_argument(argument, values);
         long result = device.objects.acknowledge(values[0], values[1], command == Bc_acquire_done);
         if (result >= 0) {
-            device.objects.refresh(device.notices);
+            device.refresh(device.notices);
             if (!device.notices.empty())
                 device.wake();
         }
@@ -190,11 +201,16 @@ long handle_command(Thread_state &thread, Binder_device &device, uint32_t comman
             state.registered = true;
             device.spawn_pending = false;
         }
+        ensure_worker_direct(device, state, thread.tid);
         return 0;
     case Bc_exit:
         if (!state.stack.empty() || !state.calls.empty())
             return -EBUSY;
+        if (state.entered && state.route.is_valid() && state.interrupt.is_valid())
+            ++device.worker_pool_gen;
         state.entered = state.registered = false;
+        if (device.primary_worker_tid == thread.tid)
+            device.primary_worker_tid = 0;
         return 0;
     default:
         return -EOPNOTSUPP;
@@ -205,7 +221,7 @@ long write_read(Thread_state &thread, Binder_device &device, unsigned fd, uintpt
 {
     auto &space = *thread.process->address_space;
     Write_read request;
-    if (!read_guest(space, address, request) || !space.writable(address, sizeof(request)))
+    if (!space.writable(address, sizeof(request)) || !Guest_access(space).load(address, request))
         return -EFAULT;
     if (request.write_consumed > request.write_size || request.read_consumed > request.read_size
         || request.write_size > Buffer_limit || request.read_size > Buffer_limit)
@@ -214,24 +230,42 @@ long write_read(Thread_state &thread, Binder_device &device, unsigned fd, uintpt
         || (request.read_size && !space.writable(request.read_buffer, request.read_size)))
         return -EFAULT;
     long result = 0;
+    auto &state = device.looper(thread.tid);
+    bool will_read = request.read_consumed < request.read_size && !nonblock;
     while (request.write_consumed < request.write_size) {
         uintptr_t command_address = request.write_buffer + request.write_consumed;
         uint32_t operation;
-        if (request.write_size - request.write_consumed < sizeof(operation)
-            || !read_guest(space, command_address, operation)) {
+        unsigned char argument[sizeof(Transaction) + sizeof(uint64_t)];
+        size_t remaining = request.write_size - request.write_consumed;
+        if (remaining < sizeof(operation)) {
             result = -EINVAL;
             break;
         }
         size_t consumed;
-        result = handle_command(thread, device, operation, command_address + sizeof(operation),
-                                request.write_size - request.write_consumed, consumed);
+        {
+            Guest_access access(space);
+            if (!access.load(command_address, operation)) {
+                result = -EFAULT;
+                break;
+            }
+            size_t bytes = (operation >> 16) & 0x3fff;
+            consumed = sizeof(operation) + bytes;
+            if (consumed > remaining || bytes > sizeof(argument)) {
+                result = consumed > remaining ? -EINVAL : -EOPNOTSUPP;
+                break;
+            }
+            if (!access.copy_in(argument, command_address + sizeof(operation), bytes)) {
+                result = -EFAULT;
+                break;
+            }
+        }
+        result = handle_command(thread, device, state, operation, argument, will_read && consumed == remaining);
         if (result < 0)
             break;
         request.write_consumed += consumed;
     }
-    auto &state = device.threads[thread.tid];
     if (result >= 0 && request.read_consumed < request.read_size) {
-        while (!deliver(device, thread.tid)) {
+        while (!deliver(*thread.process, device, thread.tid, state)) {
             if (nonblock || (!state.entered && !state.awaiting())) {
                 result = -EAGAIN;
                 break;
@@ -241,7 +275,12 @@ long write_read(Thread_state &thread, Binder_device &device, unsigned fd, uintpt
                 break;
             }
             state.waiting = !state.awaiting() && state.stack.empty();
-            runtime_wait();
+            if (state.awaiting() && state.direct_reply())
+                wait_reply(thread, device, state);
+            else if (state.direct_wait())
+                wait_request(thread, device, fd, state);
+            else
+                device.work.wait(thread);
             state.waiting = false;
             // stopProcessは別スレッドからdriver fdを閉じる。番号が再利用されても旧接続で待ち続けない。
             auto current = thread.files->get(fd);
@@ -251,29 +290,54 @@ long write_read(Thread_state &thread, Binder_device &device, unsigned fd, uintpt
             }
         }
         auto &out = state.events;
+        // 読取り専用ioctlでBr_complete等だけ先に積まれており、到着済みの要求/応答があるなら同じioctlで返す。
+        if (result >= 0 && !request.write_size && !out.empty()
+            && out.size() + sizeof(Br_spawn) + sizeof(Br_transaction_secctx) + sizeof(Transaction) + sizeof(uint64_t)
+               <= request.read_size - request.read_consumed) {
+            bool has_txn = false;
+            for (size_t off = 0; off < out.size(); ) {
+                uint32_t op;
+                std::memcpy(&op, out.data() + off, sizeof(op));
+                if (op == Br_transaction || op == Br_transaction_secctx || op == Br_reply
+                    || op == Br_dead || op == Br_failed) {
+                    has_txn = true;
+                    break;
+                }
+                off += sizeof(op) + ((op >> 16) & 0x3fff);
+            }
+            if (!has_txn && !deliver_next(*thread.process, device, thread.tid, state) && state.direct_wait()) {
+                if (!poll_direct_request(thread, device, fd, state))
+                    deliver_next(*thread.process, device, thread.tid, state);
+            }
+        }
         size_t length = 0;
+        bool delivered = false;
         while (length < out.size()) {
             uint32_t op;
             std::memcpy(&op, out.data() + length, sizeof(op));
             size_t bytes = sizeof(op) + ((op >> 16) & 0x3fff);
             if (length + bytes > request.read_size - request.read_consumed)
                 break;
+            if (op == Br_transaction || op == Br_transaction_secctx) delivered = true;
             length += bytes;
         }
         uintptr_t dest = request.read_buffer + request.read_consumed;
         if (!length && result >= 0)
             result = -ENOSPC;
-        else if (length && !space.writable(dest, length))
+        else if (length && !Guest_access(space).copy_out(dest, out.data(), length))
             result = -EFAULT;
         else if (length) {
-            std::memcpy(reinterpret_cast<void *>(dest), out.data(), length);
+            // Do not boost a queued request until BR_TRANSACTION fits in the read buffer.
+            if (delivered && !state.stack.empty()) inherit_priority(thread, state.stack.back());
             request.read_consumed += length;
             out.erase(out.begin(), out.begin() + length);
         }
     }
+    if (!Guest_access(space).store(address, request))
+        return -EFAULT;
     if (!state.events.empty())
-        device.wake();
-    return write_guest(space, address, request) ? result : -EFAULT;
+        device.readiness.notify(Ready_read);
+    return result;
 }
 }
 
@@ -330,16 +394,23 @@ long Binder_device::map(Thread_state &thread, uintptr_t address, size_t size,
 long Binder_device::ioctl(Thread_state &thread, Registers const &r)
 {
     auto fd = uint32_t(r.rdi);
+    // write_readはIPC待機中にロックを外す。別スレッドがcloseしてもdeviceを保持する。
     auto description = thread.files->share(fd);
     if (!description || description->object->ops.get() != this)
         return -EBADF;
     auto &device = *this;
+    if (r.rsi == Write_read_ioctl) {
+        if (device.hardware && !device.objects.receiver.is_valid())
+            return -ENODEV;
+        return write_read(thread, device, fd, r.rdx,
+                          __atomic_load_n(&description->status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
+    }
     auto &space = *thread.process->address_space;
     if (r.rsi == Version_ioctl)
-        return write_guest(space, r.rdx, int32_t(8)) ? 0 : -EFAULT;
+        return Guest_access(space).store(r.rdx, int32_t(8)) ? 0 : -EFAULT;
     if (r.rsi == Max_threads_ioctl || r.rsi == Spam_ioctl) {
         uint32_t value;
-        if (!read_guest(space, r.rdx, value))
+        if (!Guest_access(space).load(r.rdx, value))
             return -EFAULT;
         if (r.rsi == Max_threads_ioctl) {
             device.max_threads = value;
@@ -351,29 +422,36 @@ long Binder_device::ioctl(Thread_state &thread, Registers const &r)
         return -ENODEV;
     if (r.rsi == Context_ioctl) {
         int32_t ignored;
-        return read_guest(space, r.rdx, ignored) ? bind_manager(device, *thread.filesystem->root, {}) : -EFAULT;
+        return Guest_access(space).load(r.rdx, ignored) ? bind_manager(device, *thread.filesystem->root, {}) : -EFAULT;
     }
     if (r.rsi == Context_ext_ioctl) {
         Flat_object object;
-        if (!read_guest(space, r.rdx, object))
+        if (!Guest_access(space).load(r.rdx, object))
             return -EFAULT;
 
         return bind_manager(device, *thread.filesystem->root, object);
     }
     if (r.rsi == Thread_exit_ioctl) {
-        device.threads.erase(thread.tid);
+        auto it = device.threads.find(thread.tid);
+        if (it != device.threads.end()) {
+            for (auto &request : it->second.stack)
+                if (request.saved_nice != 20) {
+                    thread.inherited_nice = request.saved_nice;
+                    Scheduling::apply(thread);
+                    break;
+                }
+            abort_thread_requests(device, it->second);
+            device.erase_looper(thread.tid);
+        }
         return 0;
     }
-    if (r.rsi == Write_read_ioctl)
-        return write_read(thread, device, fd, r.rdx,
-                          __atomic_load_n(&description->status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
     return -ENOTTY;
 }
 
 unsigned Binder_device::events()
 {
     auto &device = *this;
-    uint32_t tid = active_syscall ? active_syscall->tid : 0;
+    uint32_t tid = current_guest_tid();
     // 受信threadからの通知時は候補をqueueに入れ、epoll_wait側で宛先を再確認する。
     bool general = true;
     for (auto const &entry : device.threads) {
@@ -391,6 +469,8 @@ unsigned Binder_device::events()
         if (request.destination ? (!tid || request.destination == tid)
                                 : general && device.available(request, tid))
             return Ready_read;
+    if (general && rings_have_ready(device, true))
+        return Ready_read;
     return 0;
 }
 

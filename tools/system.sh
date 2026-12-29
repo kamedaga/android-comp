@@ -11,7 +11,7 @@ sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}
 if [[ -z ${ANDROID_HOME:-}${ANDROID_SDK_ROOT:-} && -d ../Android/Sdk ]]; then sdk=$PWD/../Android/Sdk; fi
 image=${ANDROID_SYSTEM_IMAGE:-$sdk/system-images/android-36/default/x86_64/system.img}
 vendor=${ANDROID_VENDOR_IMAGE:-$(dirname "$image")/vendor.img}
-key=$(stat -Lc "%d:%i:%s:%y" "$image" "$vendor" tools/{system.sh,android-*.py,android_elf.py} tests/network/{cgroups,task_profiles}.json)
+key=$(stat -Lc "%d:%i:%s:%y" "$image" "$vendor" tools/{system.sh,android-*.py,android_elf.py})
 key="$key timeout=${ANDROID_HW_TIMEOUT_MULTIPLIER:-}"
 if [[ -s $work_dir/framework.tar && -f $work_dir/.source && $(cat "$work_dir/.source") == "$key" ]]; then exit 0; fi
 cache="$work_dir/android-image"
@@ -92,7 +92,7 @@ extract_files() {
 
 display_services() {
     python3 "$project_dir/tools/android-display.py" "$work_dir"
-    cp "$project_dir/tests/network/"{cgroups,task_profiles}.json "$work_dir/"
+    extract_files "$cache/system.ext4" /system/etc/cgroups.json /system/etc/task_profiles.json
     printf 'u:r:hal_graphics_allocator_default:s0' >"$work_dir/sm-gralloc"
     echo 'mapper/virtio u:object_r:hal_graphics_allocator_service:s0' >>"$work_dir/plat_service_contexts"
     printf 'u:r:hal_health_default:s0' >"$work_dir/sm-health"
@@ -102,6 +102,9 @@ display_services() {
     printf 'u:r:keystore:s0' >"$work_dir/sm-keystore"
     printf 'u:r:hwservicemanager:s0' >"$work_dir/sm-hwsm"
     printf 'u:r:mediametrics:s0' >"$work_dir/sm-metrics"
+    printf 'u:r:hal_camera_default:s0' >"$work_dir/sm-camhal"
+    printf 'u:r:cameraserver:s0' >"$work_dir/sm-camera"
+    printf 'ro.boot.qemu.legacy_fake_camera=true\n' >>"$work_dir/build.prop"
     printf 'u:r:mediaserver:s0' >"$work_dir/sm-media"
     printf 'u:r:hal_audio_default:s0' >"$work_dir/sm-audiohal"
     printf 'u:r:audioserver:s0' >"$work_dir/sm-audio"
@@ -121,7 +124,8 @@ RULES
     # L4ReにはLinuxのPSIがないため、lmkdの制御接続を使い、圧力監視は登録しない。
     printf '\nro.lmk.psi_partial_stall_ms=0\nro.lmk.psi_complete_stall_ms=0\n' >>"$work_dir/build.prop"
     debugfs -R 'cat /etc/selinux/vendor_service_contexts' "$cache/vendor.ext4" 2>/dev/null |
-        awk '$1 == "android.hardware.security.sharedsecret.ISharedSecret/gatekeeper"' >>"$work_dir/plat_service_contexts"
+        awk '$1 == "android.hardware.security.sharedsecret.ISharedSecret/gatekeeper" ||
+             $1 == "android.hardware.camera.provider.ICameraProvider/internal/1"' >>"$work_dir/plat_service_contexts"
     printf "ro.boot.fstab_suffix=virtio\n" >>"$work_dir/build.prop"
     # KeyMint用の版情報とSdkSetupが前提にする初期USB設定を配布イメージから読む。
     # ctl.startの許可やホスト側のadb接続は追加しない。
@@ -140,6 +144,15 @@ RULES
     $1 == "vold" {provide("vold")}
     $1 == "android.system.vold.IVold/default" {print "u:r:vold:s0", $2, "1 2"}
     $1 == "installd" {provide("installd")}
+    $1 == "android.hardware.camera.provider.ICameraProvider/internal/1" {
+        print "u:r:hal_camera_default:s0", $2, "1 3"
+    }
+    # cameraserverは配布ポリシー上のbinderservicedomain。ユーザー切替通知の権限照会に使う。
+    $1 == "permission" {print "u:r:cameraserver:s0", $2, "1 2"}
+    $1 == "media.camera" {
+        provide("cameraserver")
+        print "u:r:untrusted_app:s0", $2, "1 2"
+    }
     $1 == "android.service.gatekeeper.IGateKeeperService" {provide("gatekeeperd")}
     $1 == "android.system.keystore2.IKeystoreService/default" ||
     $1 ~ /^android\.security\.(apc|authorization|compat|legacykeystore|maintenance|metrics)$/ {
@@ -177,6 +190,10 @@ RULES
                 if (length($i)) api[$2, "u:object_r:" $i ":s0"] = 1
             }
         }
+        # 隔離プロセスは isolated_app / isolated_app_all の明示的な検索先に限定。
+        if ($1 == "(allow" && ($2 == "isolated_app" || $2 == "isolated_app_all") &&
+            $4 == "(service_manager" && $5 == "(find)))" && NF == 5)
+            print "u:r:isolated_app:s0 u:object_r:" $3 ":s0 1 2"
         if ($1 == "(allow" && ($2 == "platform_app" || $2 == "priv_app") &&
             $4 == "(service_manager" && $5 == "(find)))" && NF == 5) {
             domains[$2] = 1
@@ -187,7 +204,7 @@ RULES
             print "u:r:" $2 ":s0 u:object_r:" $3 ":s0 1 3"
         # 各ネイティブサービスの検索先は配布ポリシーの直接許可に限る。
         if ($1 == "(allow" && ($2 == "audioserver" || $2 == "surfaceflinger" ||
-                               $2 == "mediametrics" || $2 == "mediaserver") &&
+                               $2 == "mediametrics" || $2 == "mediaserver" || $2 == "cameraserver") &&
             $4 == "(service_manager" && $5 == "(find)))" && NF == 5)
             print "u:r:" $2 ":s0 u:object_r:" $3 ":s0 1 2"
         # Watchdogが診断対象のPIDを列挙するためのSDK側の許可。
@@ -230,7 +247,9 @@ RULES
     done
     printf 'u:r:surfaceflinger:s0' >"$work_dir/sm-sf"
     printf 'u:r:hal_graphics_composer_default:s0' >"$work_dir/sm-hwc"
+    # ページアウトしない RAM 上の WebView を PinnerService で二重に固定しない。
     cat >>"$work_dir/build.prop" <<'PROPS'
+pinner.pin_webview_size=0
 ro.sf.lcd_density=160
 ro.hardware.egl=mesa
 ro.hardware.gralloc=virtio
@@ -250,6 +269,8 @@ u:r:hal_graphics_allocator_default:s0 u:object_r:hal_graphics_allocator_service:
 u:r:hal_graphics_composer_default:s0 u:object_r:hal_graphics_allocator_service:s0 1 2
 u:r:hal_graphics_composer_default:s0 u:object_r:hal_graphics_composer_service:s0 1 3
 u:r:surfaceflinger:s0 u:object_r:hal_graphics_composer_service:s0 1 2
+u:r:hal_camera_default:s0 u:object_r:hal_graphics_allocator_service:s0 1 2
+u:r:cameraserver:s0 u:object_r:hal_graphics_allocator_service:s0 1 2
 u:r:surfaceflinger:s0 u:object_r:hal_graphics_allocator_service:s0 1 2
 u:r:surfaceflinger:s0 u:object_r:surfaceflinger_service:s0 1 3
 RULES
@@ -275,7 +296,8 @@ extract_apex os.statsd.apex
 extract_apex i18n.apex /etc/icu/icudt76l.dat /javalib/core-icu4j.jar
 extract_apex art.capex
 python3 "$project_dir/tools/android-framework.py" "$work_dir" "$image"
-printf '%s\n' libjnigraphics.so libcompiler_rt.so libandroid.so >>"$work_dir/public.libraries.txt"
+printf '%s\n' libjnigraphics.so libcompiler_rt.so libandroid.so libstdc++.so \
+    libaaudio.so libmediandk.so libwebviewchromium_plat_support.so >>"$work_dir/public.libraries.txt"
 extract_files "$cache/system.ext4" /system/etc/preloaded-classes /system/framework/framework-res.apk
     # system_server起動時に公開するBinderサービスを明示する。
     awk '

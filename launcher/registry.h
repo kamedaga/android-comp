@@ -45,6 +45,7 @@ struct App {
 struct Issuer : L4::Epiface_t<Issuer, Capcomp::App_issuer> {
     L4Re::Util::Ref_cap<L4::Rcv_endpoint>::Cap gate;
     unsigned next = 1, ticket = 0, child = 0, uid = 0, gid = 0;
+    bool isolated_only = false;
     Capcomp::App_name app{};
     Capcomp::App_domain domain = Capcomp::App_domain::Default;
     l4_ret_t op_prepare(Capcomp::App_issuer::Rights, unsigned uid, unsigned gid, Capcomp::App_domain domain,
@@ -58,6 +59,8 @@ struct Spawn_server : L4::Epiface_t<Spawn_server, Spawner> {
     Grants inherited;
     std::vector<App> apps;
     Issuer issuer;
+    unsigned delegate_uid = 0, issuer_owner = 0;
+    std::unique_ptr<Spawn_server> delegate;
     bool booted = false;
     // Moeはallocator消滅時に、別Taskが参照中のDataspaceも破棄する。
     // system_serverの接続をZygoteが閉じるまで、発行元を親側でも保持する。
@@ -75,6 +78,7 @@ struct Principal : L4::Epiface_t<Principal, Launcher, Ned::Foreign_server_object
     Capcomp::Identity identity{};
     std::string group = "/";
     bool manages_groups = false;
+    unsigned group_manager = 0;
     l4_ret_t op_hook(Launcher::Rights, unsigned command, Capcomp::Group_path const &path,
                      unsigned type, unsigned id, unsigned &result);
     l4_ret_t op_group(Launcher::Rights, unsigned op, Capcomp::Group_path const &path,

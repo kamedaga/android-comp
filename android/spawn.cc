@@ -20,7 +20,7 @@ long configure_child(Task_setup &setup, Spawn_reply const &reply)
         setup.installed.emplace_back(cap.name, cap.slot);
     }
     auto &settings = setup.settings[android_setup().index];
-    settings = (settings & Compact_log) | (uint64_t(reply.uid) << Uid_shift);
+    settings = (settings & Log_mode_mask) | (uint64_t(reply.uid) << Uid_shift);
     setup.ready_timeout_seconds = 30;
     setup.inherit_named = false;
     setup.inherit_suspend = reply.inherit_suspend;

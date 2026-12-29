@@ -4,7 +4,7 @@
 
 namespace Capcomp {
 struct Fs_context;
-constexpr uint64_t Compact_log = 1;
+constexpr uint64_t Log_mode_mask = 3;
 constexpr unsigned Uid_shift = 32;
 struct Process_state;
 void configure_identity(Thread_state &, bool child);

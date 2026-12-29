@@ -6,12 +6,15 @@ from check import capture, require
 log = Path("build/android.log")
 try:
     output = capture(sys.argv[1:], log, int(os.getenv("L4RE_CHECK_TIMEOUT", "40")))
-    require("[capcomp-suite] complete cases=4 failed=0" in output, "Android tasks failed")
+    require("[capcomp-suite] complete cases=5 failed=0" in output, "Android tasks failed")
     for role in ("parent", "child", "app"):
         require(f"!{role}-debug" not in output, f"Compact logging lost in {role}")
-    for role in ("writer", "reader", "app", "legacy"):
+    require("boot-filtered" not in output, "Boot logging printed an unrelated tag")
+    for role in ("writer", "reader", "app", "legacy", "boot"):
         require(f"[capcomp-result] case={role} status=0" in output, f"Missing task {role}")
-    for line in ("I/probe: legacy-options",
+    for line in ("I/probe: legacy-options", "I/Zygote: boot-visible",
+                 "F/probe: boot-fatal", "E/probe: boot-crash",
+                 "I/probe: profile-groups-and-timer-slack",
                  "PASS: private tmpfs, user symlink and CE/DE mounts.",
                  "PASS: saved IDs and suspend capability.",
                  "PASS: Launcher reaped failed fork.",

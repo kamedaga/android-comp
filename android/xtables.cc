@@ -88,15 +88,14 @@ long xtables_option(Thread_state &thread, Registers const &r, bool ipv6)
     if (r.rax != 54 && r.rax != 55) return -EOPNOTSUPP;
     if (r.rsi != (ipv6 ? 41u : 0u)) return -ENOPROTOOPT;
     auto &space = *thread.process->address_space;
+    Guest_access access(space);
     bool read = r.rax == 55;
     unsigned length = r.r8;
-    if (read) {
-        if (!space.writable(r.r8, 4)) return -EFAULT;
-        memcpy(&length, reinterpret_cast<void *>(r.r8), 4);
-        if (!space.writable(r.r10, length)) return -EFAULT;
-    }
-    if (!space.readable(r.r10, length)) return -EFAULT;
-    auto *data = reinterpret_cast<unsigned char *>(r.r10);
+    if (read && (!access.output(r.r8, sizeof(length)) || !access.load(r.r8, length)))
+        return -EFAULT;
+    auto data = static_cast<unsigned char const *>(access.input(r.r10, length));
+    auto output = read ? static_cast<unsigned char *>(access.output(r.r10, length)) : nullptr;
+    if (!data || (read && !output)) return -EFAULT;
     if (read && (r.rdx == (ipv6 ? 68u : 66u) || r.rdx == (ipv6 ? 69u : 67u))) {
         if (length != 30 || !memchr(data, 0, 29)) return -EINVAL;
         // netdのルール保存に対応する拡張とABI版だけを通知する。
@@ -106,13 +105,13 @@ long xtables_option(Thread_state &thread, Registers const &r, bool ipv6)
             {"tcp", 0}, {"u32", 0}
         };
         for (auto const &ext : extensions)
-            if (!strcmp(reinterpret_cast<char *>(data), ext.name))
+            if (!strcmp(reinterpret_cast<char const *>(data), ext.name))
                 return data[29] == ext.revision ? 0 : -EPROTONOSUPPORT;
         return -ENOENT;
     }
     if (length < 32 || !memchr(data, 0, 32)) return -EINVAL;
     unsigned i = 0;
-    while (i < 5 && strcmp(reinterpret_cast<char *>(data), tables[i].name)) ++i;
+    while (i < 5 && strcmp(reinterpret_cast<char const *>(data), tables[i].name)) ++i;
     if (i == 5) return -ENOENT;
     static Local_dataspace page;
     if (!page.data) {
@@ -126,12 +125,12 @@ long xtables_option(Thread_state &thread, Registers const &r, bool ipv6)
     auto info = table.info;
     if (info.size > sizeof(table.rules) || info.count > info.size / 112) return -EINVAL;
     if (read && r.rdx == 64 && length == sizeof(info)) {
-        memcpy(data, &info, length);
+        memcpy(output, &info, length);
         return 0;
     }
     if (read && r.rdx == 65 && length >= 40) {
         if (get<unsigned>(data + 32) != info.size || length != 40 + info.size) return -EAGAIN;
-        memcpy(data + 40, table.rules, info.size);
+        memcpy(output + 40, table.rules, info.size);
         return 0;
     }
     if (!read && r.rdx == 64 && length >= sizeof(Replace)) {
@@ -145,8 +144,8 @@ long xtables_option(Thread_state &thread, Registers const &r, bool ipv6)
         if (next.size != length - sizeof(Replace) || next.size > sizeof(table.rules) ||
             next.hooks != info.hooks || !valid(next, data + sizeof(Replace), ipv6)) return -EINVAL;
         if (replacement.counters != info.count) return -EAGAIN;
-        if (!space.writable(replacement.previous, 16 * info.count)) return -EFAULT;
-        auto old = reinterpret_cast<unsigned char *>(replacement.previous);
+        auto old = static_cast<unsigned char *>(access.output(replacement.previous, 16 * info.count));
+        if (!old) return -EFAULT;
         unsigned offset = ipv6 ? 140 : 88;
         for (unsigned j = 0, pos = 0; j < info.count; ++j) {
             if (pos + (ipv6 ? 168 : 112) > info.size) return -EINVAL;

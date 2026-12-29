@@ -14,6 +14,7 @@ module files.lua
 module system.lua
 module services.lua
 module system-files.lua
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module[nostrip] android-comp.so
@@ -69,6 +70,7 @@ module[nostrip,no-shlib-scan] app_process64
 module[nostrip] framework.tar
 module[nostrip] framework.classpath
 module[nostrip] build.prop
+module[nostrip] webview-command-line
 
 group system_services
 module[nostrip] sm-app
@@ -121,7 +123,7 @@ module pci-vendor
 module pci-revision
 
 entry android
-roottask moe rom/android.cfg
+roottask moe-android rom/android.cfg
 module android-input
 module android-network.lua
 module android-network
@@ -148,6 +150,12 @@ module[nostrip] sm-hwsm
 module[nostrip] sm-metrics
 module[no-shlib-scan,nostrip] mediametrics
 module[nostrip] mediametrics.tar
+module[nostrip] sm-camhal
+module[no-shlib-scan,nostrip] android.hardware.camera.provider.ranchu
+module[nostrip] camhal.tar
+module[nostrip] sm-camera
+module[no-shlib-scan,nostrip] cameraserver
+module[nostrip] cameraserver.tar
 module[nostrip] sm-media
 module[no-shlib-scan,nostrip] mediaserver
 module[nostrip] mediaserver.tar

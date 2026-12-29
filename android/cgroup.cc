@@ -1,4 +1,5 @@
 #include "cgroup.h"
+#include "task_profiles.h"
 #include "../include/credentials.h"
 #include <l4/re/env>
 #include <algorithm>
@@ -76,6 +77,8 @@ static bool parse_pid(std::string_view text, unsigned &pid)
 
 long cgroup_membership(Thread_state &thread, std::string const &name, std::string &text)
 {
+    long profiles = profile_proc(thread, name, text);
+    if (profiles && (name.size() < 7 || name.substr(name.size()-7) != "/cgroup")) return profiles;
     constexpr std::string_view prefix = "proc/", suffix = "/cgroup";
     std::string_view id(name);
     if (id.substr(0, prefix.size()) != prefix) return 0;
@@ -85,13 +88,13 @@ long cgroup_membership(Thread_state &thread, std::string const &name, std::strin
     unsigned pid = 0;
     if (id != "self" && id != "thread-self") {
         if (!parse_pid(id, pid) || !pid) return -ENOENT;
-        if (pid == thread.process->pid) pid = 0;
+        if (pid == thread.process->pid || profiles) pid = 0;
     }
     std::string path;
     long result = request(Group_op::Membership, "/", pid, &path);
     if (result < 0 && pid) return -ENOENT;
     if (result < 0 && result != -ENOENT) return result;
-    text = "0::" + (path.empty() ? "/" : path) + "\n";
+    text += "0::" + (path.empty() ? "/" : path) + "\n";
     return 1;
 }
 
@@ -167,9 +170,10 @@ long write_cgroup(Thread_state &thread, File_description &file, Registers const 
         return -EBADF;
     if (!r.rdx || r.rdx > 11)
         return -EINVAL;
-    if (!thread.process->address_space->readable(r.rsi, r.rdx))
+    char text[11];
+    if (!Guest_access(*thread.process->address_space).copy_in(text, r.rsi, r.rdx))
         return -EFAULT;
-    std::string_view input(reinterpret_cast<char const *>(r.rsi), r.rdx);
+    std::string_view input(text, r.rdx);
     if (input.back() == '\n') input.remove_suffix(1);
     unsigned pid;
     if (!parse_pid(input, pid)) return -EINVAL;
@@ -205,10 +209,8 @@ long read_cgroup(Thread_state &thread, File_description &file, Registers const &
     if (file.position() >= text.size())
         return 0;
     size_t count = std::min<size_t>(r.rdx, text.size() - file.position());
-    if (count && !thread.process->address_space->writable(r.rsi, count))
+    if (!Guest_access(*thread.process->address_space).copy_out(r.rsi, text.data() + file.position(), count))
         return -EFAULT;
-    if (count)
-        memcpy(reinterpret_cast<void *>(r.rsi), text.data() + file.position(), count);
     file.position() += count;
     return count;
 }

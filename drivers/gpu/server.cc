@@ -14,7 +14,9 @@ using namespace Gpu_ipc;
 
 namespace {
 enum : unsigned { Render = 4, Scanout_only = 8, Allocate_only = 12, Open = 16, Deleted = 20, Client_base = 24 };
-constexpr unsigned Max_clients = 8;
+// SystemUI と常駐サービスに加えて一覧のアプリを同時に保持できる枠。
+// DMA バッファは各セッションの初回 open 時だけ確保する。
+constexpr unsigned Max_clients = 24;
 static_assert(Client_base + Max_clients * 4 < Shared_begin * 4);
 
 struct Session {
@@ -132,7 +134,11 @@ void Gpu::serve()
   };
 
   // 画像そのものはGPUに保持する。CPU用のbackingやコマンド領域を他のTaskへ渡さない。
-  L4Re::Util::Unique_del_cap<L4::Ipc_gate> images[Shared_slots];
+  // アプリ切替中は合成側が以前の画像も保持する。小さな画像にも最大画像と
+  // 同じ枠を使わせず、共有画像の実際の RGBA バイト数に対して上限を設ける。
+  constexpr unsigned Image_budget = 512 * 1024 * 1024;
+  unsigned image_bytes = 0;
+  static L4Re::Util::Unique_del_cap<L4::Ipc_gate> images[Shared_slots];
   auto allocate = [&](Request const &r) -> long {
     auto const &v = r.resource;
     constexpr unsigned Rgba = 67, Bind = (1u << 18) | (1u << 3) | (1u << 1);
@@ -140,25 +146,33 @@ void Gpu::serve()
         v.depth != 1 || v.layers != 1 || v.last_level || v.samples || v.flags != 0 ||
         v.bind != Bind || r.size != v.width * v.height * 4 || r.size > Max_image_bytes)
       return -EINVAL;
-    for (unsigned id = Shared_begin; id < Slots; ++id) {
-      auto &token = images[id - Shared_begin];
-      // 最後のfdやFBが閉じられるとgateが消える。走査中だけは引き続き保持する。
-      if (displayed == id || (token.is_valid() && l4_error(env->task()->cap_valid(token.get())) != 0))
+    unsigned id = Slots;
+    for (unsigned i = Shared_begin; i < Slots; ++i) {
+      auto &token = images[i - Shared_begin];
+      // 最後の fd や FB が閉じられた画像だけを回収する。走査中の画像は残す。
+      if (displayed == i || (token.is_valid() && l4_error(env->task()->cap_valid(token.get())) != 0))
         continue;
-      if (buffers[id].bytes && !release(id))
-        return -EIO;
-      auto next = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
-      if (!next.is_valid() || l4_error(env->factory()->create_gate(next.get(), env->main_thread(), id * 4)) < 0)
-        return -ENOMEM;
-      if (!execute(Resource3d{command(Create_3d), id, 2, Rgba, Bind, v.width, v.height, 1, 1, 0, 0, 0, 0}))
-        return -EIO;
-      // 画像のgateを提示したコンテキストだけにImport時に接続する。
-      buffers[id] = {r.size, v.width, v.height};
-      token = std::move(next);
-      printf("GPU allocated DMA-BUF resource %u\n", id);
-      return id;
+      if (unsigned bytes = buffers[i].bytes) {
+        if (!release(i)) return -EIO;
+        image_bytes -= bytes;
+        token.reset();
+      }
+      if (id == Slots) id = i;
+      // 容量が不足する場合は空き ID を見つけても回収を続ける。
+      if (r.size <= Image_budget - image_bytes) break;
     }
-    return -ENOSPC;
+    if (id == Slots || r.size > Image_budget - image_bytes) return -ENOSPC;
+    auto next = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
+    if (!next.is_valid() || l4_error(env->factory()->create_gate(next.get(), env->main_thread(), id * 4)) < 0)
+      return -ENOMEM;
+    if (!execute(Resource3d{command(Create_3d), id, 2, Rgba, Bind, v.width, v.height, 1, 1, 0, 0, 0, 0}))
+      return -EIO;
+    // 画像のgateを提示したコンテキストだけにImport時に接続する。
+    buffers[id] = {r.size, v.width, v.height};
+    image_bytes += r.size;
+    images[id - Shared_begin] = std::move(next);
+    printf("GPU allocated DMA-BUF resource %u\n", id);
+    return id;
   };
 
   auto dispatch = [&](unsigned index, Request r) -> long {
@@ -253,6 +267,11 @@ void Gpu::serve()
     if (l4_msgtag_has_error(tag))
       continue;
     label &= ~3UL;
+    // used.index の更新を先に観測した場合、完了割り込みはここに届く。
+    if (label == Transport::Irq_label) {
+      device.acknowledge_irq();
+      continue;
+    }
     if (label == Deleted && deleted.is_valid()) {
       for (unsigned i = 1; i <= Max_clients; ++i)
         if (clients[i].data && (!clients[i].gate.is_valid() ||

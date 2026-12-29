@@ -14,7 +14,13 @@ do
     size = assert(tonumber(size))
     local ds = L4.Env.user_factory:create(L4.Proto.Dataspace, size)
     L4.copy_config(ds, source, assert(file:seek()), size)
-    config[name] = {file = ds:m("r"), value = assert(file:read(size))}
+    local entry = {file = ds:m("r")}
+    if name:match("%.tar$") then
+      assert(file:seek("cur", size))
+    else
+      entry.value = assert(file:read(size))
+    end
+    config[name] = entry
   end
   file:close()
 end
@@ -50,7 +56,7 @@ local binder, hardware = loader:new_channel(), loader:new_channel()
 local lmkd = loader:create_namespace({})
 local tasks = {}
 local publish = assert(loadfile("rom/system-files.lua"))
-local files = publish(services, properties, rom_file, read_only_namespace)
+local files = publish(services, properties, rom_file, read_only_namespace, config["apex.list"].value)
 
 local function configure_zygote(service, caps, owner)
   -- app_process が所有者とモードを設定する dalvik-cache は Zygote 専用。
@@ -101,6 +107,8 @@ local function capabilities(service, owner, caps)
     caps.linux_hwbinder = hardware:m("rs")
   elseif name == "apexd" then
     caps.linux_kmsg = caps.linux_stdout
+  elseif name == "camhal" then
+    caps.gpu_open = L4.Env.gpu_open:m("r")
   elseif name == "sf" then
     caps.linux_drm = L4.Env.linux_drm:m("r")
     caps.gpu_buffers = L4.Env.gpu_buffers:m("rw")
@@ -122,10 +130,13 @@ local function arguments(service)
   if service.hw then dir = "/system/bin/hw/" end
   if service.vendor then dir = "/vendor/bin/hw/" end
   if service.hal then dir = "/apex/com.android.hardware." .. service.hal .. "/bin/hw/" end
-  local opts = {config["full-log"] and "--quiet-startup" or "--compact-log", "--guest-path", dir .. service.target}
+  local log = config["full-log"] and "--quiet-startup" or config["compact-log"] and "--compact-log" or "--boot-log"
+  local opts = {log, "--guest-path", dir .. service.target}
   local function add(...)
     for _, value in ipairs({...}) do opts[#opts+1] = value end
   end
+  if service.sys_nice then add("--sys-nice") end
+  if service.task_profile then add("--task-profile", service.task_profile) end
   if not service.dirs then add("--immutable-files") end
   if service.zygote or service.dirs then add("--env", "ANDROID_DATA=/data", "--env", "ANDROID_ROOT=/system") end
   if service.seqpacket then add("--seqpacket-socket", service.seqpacket) end
@@ -136,13 +147,25 @@ local function arguments(service)
   end
   local boot, dex = classpath("framework")
   local server, standalone = classpath("systemserver")
-  add("--guest-gs", "--ibtpoline", "--jit-cache", "--stack-size", "2097152", "--load-min", "0x30000000",
+  -- Settings などの大きな APK を開き直すたびに展開しない。上限は子プロセスごとに適用する。
+  add("--file-cache-mib", "256", "--guest-gs", "--ibtpoline", "--jit-cache", "--stack-size", "2097152", "--load-min", "0x30000000",
+      "--env", "ANDROID_STORAGE=/storage", "--env", "EXTERNAL_STORAGE=/sdcard",
       "--env", "ANDROID_ART_ROOT=/apex/com.android.art", "--env", "ANDROID_I18N_ROOT=/apex/com.android.i18n",
       "--env", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata", "--env", "SYSTEMSERVERCLASSPATH=" .. server,
       "--block-suspend", "--zygote-sockets", "--env", "BOOTCLASSPATH=" .. boot, "--env", "DEX2OATBOOTCLASSPATH=" .. dex)
   if standalone and standalone ~= "" then add("--env", "STANDALONE_SYSTEMSERVER_JARS=" .. standalone) end
-  return opts, {"-Xzygote", "-Xbootclasspath:" .. boot, "-Xnoimage-dex2oat", "/system/bin",
-                "--zygote", "--start-system-server", "--socket-name=zygote"}
+  local args = {"-Xzygote", "-Xbootclasspath:" .. boot}
+  if config["art-image"] then
+    -- ART の既定の再配置先はゲストの低位 mmap 領域外。生成時の配置を使う。
+    table.insert(args, "-Xnorelocate")
+    table.insert(args, "-Ximage:/system/framework/boot.art")
+  else
+    table.insert(args, "-Xnoimage-dex2oat")
+  end
+  for _, arg in ipairs({"/system/bin", "--zygote", "--start-system-server", "--socket-name=zygote"}) do
+    table.insert(args, arg)
+  end
+  return opts, args
 end
 
 local function start(service)
@@ -151,7 +174,7 @@ local function start(service)
   local factory = L4.Env.factory:create(L4.Proto.Factory, (service.zygote and 64 or 8) * MiB):m("rws")
   local env = {
     loader = L4.Loader.new({mem = memory, rm_fab = memory, factory = factory, default_caps = {}}),
-    scheduler = loader:create_sched_proxy({prio_limit = 2, prio_offset = 0, cpus = L4.Cpu_set:new()}):m("rs"),
+    scheduler = L4.Env.scheduler:m("rs"),
   }
   local caps = policy.guest(service.memory, {"android", "binder"})
   local owner
@@ -169,8 +192,11 @@ for _, service in ipairs(services) do
   if service.name == "sm" then
     local network = loader:new_channel()
     local task, _, _, _, daemon, stats = assert(loadfile("rom/android-network.lua"))(
-        network, {properties = properties, binder = binder, changed = network_changed})
+        network, {scheduler = L4.Env.scheduler, properties = properties, binder = binder, changed = network_changed})
     tasks.network, tasks.netd = task, daemon
-    files = publish(services, properties, rom_file, read_only_namespace, stats)
+    files = publish(services, properties, rom_file, read_only_namespace, config["apex.list"].value, stats)
+  elseif service.zygote then
+    -- Zygote の初期動的リンク・ART起動と23サービスの起動バーストが競合するのを避ける。
+    L4.msleep(3000)
   end
 end

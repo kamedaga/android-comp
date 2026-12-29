@@ -2,6 +2,8 @@
 
 #include <l4/re/env>
 #include <l4/re/error_helper>
+#include <l4/re/util/unique_cap>
+#include <l4/sys/irq>
 #include <l4/util/util.h>
 #include <l4/vbus/vbus>
 #include <l4/vbus/vbus_pci>
@@ -114,6 +116,52 @@ struct Pci : L4vbus::Pci_dev
     uint64_t offset = uint64_t(index) * multiplier;
     require(offset + 2 <= doorbell.length, "Notify offset outside BAR");
     return reinterpret_cast<volatile uint16_t *>(map(doorbell, offset + 2) + offset);
+  }
+};
+
+inline auto get_icu(L4vbus::Device const &root)
+{
+  L4vbus::Icu controller;
+  auto icu = L4Re::chkcap(L4Re::Util::make_unique_cap<L4::Icu>());
+  chksys(root.device_by_hid(&controller, "L40009"), "Find PCI ICU");
+  chksys(controller.vicu(icu.get()), "Get PCI ICU");
+  return icu;
+}
+
+// PCI INTx は ISR の読み出しでデバイス側の割り込みを解除する。
+// 再有効化する相手は ICU の bind の戻り値で決まる。
+class Pci_irq
+{
+  L4Re::Util::Unique_cap<L4::Irq> irq;
+  L4::Cap<L4::Icu> icu;
+  volatile uint8_t *isr;
+  unsigned line;
+  bool via_icu;
+
+public:
+  unsigned bind(Pci const &pci, L4::Cap<L4::Icu> controller, l4_umword_t label)
+  {
+    auto env = L4Re::Env::env();
+    icu = controller;
+    isr = reinterpret_cast<volatile uint8_t *>(pci.map(pci.isr, 1));
+    unsigned char trigger, polarity;
+    line = chksys(pci.irq_enable(&trigger, &polarity), "Route PCI IRQ");
+    irq = L4Re::chkcap(L4Re::Util::make_unique_cap<L4::Irq>());
+    chksys(env->factory()->create(irq.get()), "Create PCI IRQ");
+    via_icu = chksys(icu->bind(line, irq.get()), "Bind PCI IRQ");
+    auto thread = L4::Ipc::make_cap(env->main_thread(), L4_CAP_FPAGE_RWS);
+    chksys(irq->bind_thread(thread, label), "Attach PCI IRQ");
+    unmask();
+    return line;
+  }
+
+  l4_cap_idx_t cap() const { return irq.get().cap(); }
+  void acknowledge() { (void)*isr; }
+  void unmask()
+  {
+    auto tag = via_icu ? icu->unmask(line) : irq->unmask();
+    // unmask は送信のみなので、返信ラベルは検査しない。
+    chksys(-static_cast<long>(l4_ipc_error(tag, l4_utcb())), "Unmask PCI IRQ");
   }
 };
 

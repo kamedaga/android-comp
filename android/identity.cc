@@ -46,12 +46,18 @@ long android_set_ids(Thread_state &thread, Registers &r)
     bool group = !pending->gid_set;
     unsigned id = r.rdi;
     if (r.rax != (group ? 119U : 117U) || id == UINT32_MAX
-        || id != unsigned(r.rsi) || id != unsigned(r.rdx) || (!group && id != pending->uid)
-        || process.identity.uid.effective) return -EPERM;
+        || id != unsigned(r.rsi) || id != unsigned(r.rdx) || (!group && id != pending->uid)) return -EPERM;
 
     Id_change change;
-    long error = prepare_id_change(process.identity, r, change);
-    if (error < 0) return error;
+    if (process.identity.uid.effective == 1053) {
+        // WebView 子の UID/GID は Launcher が予約した isolated UID に限る。
+        if (id != pending->uid || id < 99000 || id > 99999) return -EPERM;
+        change = {group, {id, id, id}};
+    } else {
+        if (process.identity.uid.effective) return -EPERM;
+        long error = prepare_id_change(process.identity, r, change);
+        if (error < 0) return error;
+    }
     App_name app{};
     auto issuer = L4Re::Env::env()->get_cap<Launcher>("launcher");
     if (!issuer.is_valid() || issuer->specialize(group, id, app) < 0) return -EPERM;
@@ -64,6 +70,8 @@ long android_set_ids(Thread_state &thread, Registers &r)
         pending.reset();
         if (app.text[0] && !app.text[sizeof(app.text) - 1])
             init_app_dirs(*thread.filesystem, app.text, id);
+        // SIM Toolkit と TelephonyProvider は radio UID の同一プロセスで動作する。
+        if (id == 1001) init_app_dirs(*thread.filesystem, "com.android.providers.telephony", id);
     }
     return 0;
 }

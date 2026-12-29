@@ -1,6 +1,6 @@
 #include "transport.h"
 #include <gpu_protocol.h>
-#include "../virtio_pci.h"
+#include <l4/sys/kip.h>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -64,7 +64,6 @@ Transport::Transport(unsigned buffer_bytes)
   buffer_address = base + queue_bytes;
   buffer = reinterpret_cast<void *>(address + queue_bytes);
   queue = new (reinterpret_cast<void *>(address)) Queue{};
-  queue->avail.flags = 1; // ポーリング中は完了割り込みを要求しない。
   cfg.select = 0;
   require(cfg.size >= Queue::count && !cfg.enable, "Invalid control queue");
   cfg.size = Queue::count;
@@ -73,7 +72,16 @@ Transport::Transport(unsigned buffer_bytes)
   set_address(cfg.device, base + offsetof(Queue, used));
   notify = pci.notification(cfg.notify_offset);
   cfg.enable = 1;
+
+  icu = get_icu(root);
+  irq.bind(pci, icu.get(), Irq_label);
   cfg.status = Pci::Ack | Pci::Driver | Pci::Features_ok | Pci::Ready;
+}
+
+void Transport::acknowledge_irq()
+{
+  irq.acknowledge();
+  irq.unmask();
 }
 
 uint64_t Transport::map_dma(L4::Cap<L4Re::Dataspace> ds, unsigned bytes)
@@ -116,9 +124,22 @@ unsigned Transport::submit(void const *request, unsigned size, void *reply, unsi
   // DMA先から記述子、公開インデックス、通知の順で見えるようにする。
   __atomic_store_n(&q.avail.index, ++index, __ATOMIC_SEQ_CST);
   *notify = 0;
-  for (int i = 0; __atomic_load_n(&q.used.index, __ATOMIC_ACQUIRE) != index; ++i) {
-    require(i < 2000, "Control queue timeout");
-    l4_sleep(1);
+  // 遅延した割り込みでも起きるため、完了は常に used.index で判定する。
+  // 処理中のクライアント以外の要求を受け取らないよう、GPU IRQ だけを待つ。
+  auto deadline = l4_kip_clock(l4re_kip()) + 2000000;
+  while (__atomic_load_n(&q.used.index, __ATOMIC_ACQUIRE) != index) {
+    auto now = l4_kip_clock(l4re_kip());
+    if (now >= deadline) {
+      require(__atomic_load_n(&q.used.index, __ATOMIC_ACQUIRE) == index, "Control queue timeout");
+      break;
+    }
+    auto timeout = l4_timeout(L4_IPC_TIMEOUT_NEVER, l4_timeout_from_us(deadline - now));
+    auto tag = l4_ipc_receive(irq.cap(), l4_utcb(), timeout);
+    auto error = l4_ipc_error(tag, l4_utcb());
+    if (error == L4_IPC_RETIMEOUT)
+      continue;
+    require(!error, "Receive GPU IRQ");
+    acknowledge_irq();
   }
   auto result = q.used.ring[slot];
   require(!result.id && result.size <= capacity, "Invalid control response");

@@ -29,8 +29,16 @@ std::shared_ptr<Unix_service> local_service(std::string const &path, unsigned ty
     return {};
 }
 
+bool webview_socket(std::string const &path)
+{
+    constexpr std::string_view webview = "com.android.internal.os.WebViewZygoteInit/";
+    return !path.empty() && !path[0] && std::string_view(path).substr(1, webview.size()) == webview;
+}
+
 L4::Cap<L4Re::Namespace> socket_directory(std::string const &path)
 {
+    if (webview_socket(path))
+        return L4Re::Env::env()->get_cap<L4Re::Namespace>("webview_sockets");
     if (path == "/dev/socket/lmkd")
         return L4Re::Env::env()->get_cap<L4Re::Namespace>("lmkd_sockets");
     return L4::Cap<L4Re::Namespace>();
@@ -74,8 +82,8 @@ void initialize_sockets(Thread_state &thread, Environment *environment)
         }
         return;
     }
-    // 公開時に受信スレッドの開始を待つ。runtime_wait はロックを保持して呼ぶ。
-    runtime_lock();
+    // 公開時に受信スレッドの開始を待つ。wait_state_change はロックを保持して呼ぶ。
+    lock_state();
     Environment guest;
     constexpr std::string_view prefix = "CAPCOMP_SOCKET=";
     for (auto &entry : *environment) {
@@ -83,12 +91,23 @@ void initialize_sockets(Thread_state &thread, Environment *environment)
         if (option.substr(0, prefix.size()) == prefix)
             control_socket(thread, guest, option.substr(prefix.size()));
         else if (entry == "CAPCOMP_COMPACT_LOG=1")
-            compact_android_log = true;
+            android_log_mode = Log_mode::Compact;
         else
             guest.push_back(std::move(entry));
     }
     environment->swap(guest);
-    runtime_unlock();
+    unlock_state();
+}
+
+long android_bind(Thread_state &thread, Registers &r)
+{
+    long result = linux_syscall(thread, r);
+    if (!result && thread.process->identity.uid.effective == 1053) {
+        auto fd = thread.files->get(r.rdi);
+        auto socket = fd ? fd->object->unix_socket : nullptr;
+        if (socket && webview_socket(socket->address.bytes)) socket->detach_on_fork = true;
+    }
+    return result;
 }
 
 long android_connect(Thread_state &thread, Registers &r)
@@ -109,8 +128,9 @@ long android_connect(Thread_state &thread, Registers &r)
     }
     auto names = socket_directory(address.bytes);
     result = connect_peer(thread, file, std::move(address), names);
-    if (!result && endpoint->type == Socket_stream && endpoint->peer.bytes == "/dev/socket/zygote") {
-        auto issuer = L4Re::Env::env()->get_cap<App_issuer>("app_issuer");
+    bool web = webview_socket(endpoint->peer.bytes);
+    if (!result && endpoint->type == Socket_stream && (web || endpoint->peer.bytes == "/dev/socket/zygote")) {
+        auto issuer = L4Re::Env::env()->get_cap<App_issuer>(web ? "web_issuer" : "app_issuer");
         if (issuer.is_valid()) endpoint->protocol = std::make_unique<Zygote_command>(issuer);
     }
     return result;

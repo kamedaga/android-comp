@@ -51,7 +51,6 @@ l4_ret_t Principal::op_outgoing(Launcher::Rights, unsigned target, unsigned hard
         if (!cap.is_valid() || l4_error(L4Re::Env::env()->factory()->create(cap.get())) < 0)
             return -L4_ENOMEM;
         channel = std::move(cap);
-        printf("[launcher] credential %u -> %u\n", owner, target);
     }
     gate = Snd_fpage(channel.get(), L4_CAP_FPAGE_R);
     return 0;
@@ -111,7 +110,7 @@ void remove_principal(unsigned owner)
     auto it = principals.find(owner);
     if (it == principals.end())
         return;
-    if (auto server = it->second->spawner.get()) {
+    for (auto server = it->second->spawner.get(); server; server = server->delegate.get()) {
         if (server->issuer.gate.get().is_valid())
             Ned::server.registry()->unregister_obj(&server->issuer);
         Ned::server.registry()->unregister_obj(server);

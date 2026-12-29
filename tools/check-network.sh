@@ -10,7 +10,7 @@ case ${L4RE_ACCEL:-kvm} in
 esac
 android=${ANDROID_NETWORK_DIR:-$PWD/build/android}
 for name in socket cgroup map; do
-    musl-gcc -static -no-pie -Os -Wall -Wextra -Werror \
+    musl-gcc -static -no-pie -pthread -Os -Wall -Wextra -Werror \
         -idirafter "/usr/include/$(gcc -dumpmachine)" -idirafter /usr/include \
         "tests/network/$name-linux.c" -o "build/$name-linux"
 done

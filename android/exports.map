@@ -1,1 +1,1 @@
-{ local: *; };
+{ global: capcomp_preserves_x87; local: *; };

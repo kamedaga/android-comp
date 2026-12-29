@@ -25,7 +25,11 @@ int enable_spawn(lua_State *l)
 {
     unsigned owner = luaL_checkinteger(l, 1);
     auto parent = principals.find(owner);
-    if (parent == principals.end() || parent->second->spawner)
+    auto delegate_uid = luaL_optinteger(l, 7, 0);
+    if (parent == principals.end() || delegate_uid < 0 || delegate_uid >= UINT32_MAX)
+        return luaL_error(l, "Invalid spawn owner");
+    auto &root = parent->second->spawner;
+    if (delegate_uid ? (!root || root->delegate || lua_isnoneornil(l, 5)) : bool(root))
         return luaL_error(l, "Invalid spawn owner");
     auto server = std::make_unique<Spawn_server>();
     server->owner = owner;
@@ -45,7 +49,13 @@ int enable_spawn(lua_State *l)
             return luaL_error(l, "Cannot register app issuer");
         }
     }
-    parent->second->spawner = std::move(server);
+    if (delegate_uid) {
+        server->issuer.isolated_only = true;
+        server->owner = 0;
+        root->delegate_uid = delegate_uid;
+        root->delegate = std::move(server);
+    } else
+        root = std::move(server);
     return 0;
 }
 
@@ -68,7 +78,9 @@ int add_app(lua_State *l)
     read_grants(l, 7, app.grants);
     if (!lua_isnoneornil(l, 6))
         app.properties = Lua::check_cap(l, 6)->cap<void>();
-    server.apps.push_back(std::move(app));
+    auto target = lua_toboolean(l, 8) ? server.delegate.get() : &server;
+    if (!target) return luaL_error(l, "Missing child Zygote");
+    target->apps.push_back(std::move(app));
     return 0;
 }
 
@@ -76,6 +88,7 @@ l4_ret_t Issuer::op_prepare(Capcomp::App_issuer::Rights, unsigned user, unsigned
                             Capcomp::App_domain requested, Capcomp::App_name const &name, unsigned &result)
 {
     if (!user || user == UINT32_MAX || group == UINT32_MAX || !next) return -L4_EINVAL;
+    if (isolated_only && (user < 99000 || user > 99999 || group != user)) return -L4_EPERM;
     if (ticket) return -L4_EBUSY;
     result = ticket = next++;
     app = name;
@@ -113,7 +126,7 @@ App const *Spawn_server::profile() const
     if (issuer.ticket && issuer.child) return nullptr;
     // system_serverの予約した通常アプリだけを分類する。isolated UIDは対象外。
     // Binderの送信元と/proc/self/attr/currentは同じプロファイルから取る。
-    auto context = "u:r:untrusted_app:s0";
+    auto context = issuer.isolated_only ? "u:r:isolated_app:s0" : "u:r:untrusted_app:s0";
     unsigned aid = issuer.uid % 100000;
     if (aid >= 10000 && aid <= 19999) {
         if (issuer.domain == Capcomp::App_domain::Platform) context = "u:r:platform_app:s0";
@@ -179,6 +192,9 @@ l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &repl
         if (entry.second->identity.pid == pid)
             return -L4_EINVAL;
 
+    if (!owner) return -L4_EPERM;
+    bool delegating = delegate && issuer.ticket && issuer.uid == delegate_uid;
+    if (delegating && delegate->owner) return -L4_EBUSY;
     auto app = this->profile();
     if (issuer.gate.get().is_valid() && !app) return -L4_EPERM;
     bool requested = issuer.ticket != 0;
@@ -217,6 +233,10 @@ l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &repl
     unsigned child = reply.owner = entry->owner;
     reply.uid = entry->identity.uid;
     if (requested) issuer.child = child;
+    if (delegating) delegate->owner = child;
+    // 子 Zygote では system_server が fork 後の cgroup 配置を担当する。
+    if (delegate && reply.inherit_suspend) delegate->issuer_owner = child;
+    entry->group_manager = issuer_owner;
     // 初回forkの一つだけ。通常のアプリは従来どおりreap時に資源枠を戻す。
     if (reply.inherit_suspend)
         system_memory = std::move(entry->memory);
@@ -235,6 +255,10 @@ l4_ret_t Spawn_server::op_reap(Spawner::Rights, unsigned child)
         return -L4_EPERM;
     // 応答を受け取れず子が先に終了しても、以降の予約を塞がない。
     if (issuer.child == child) issuer.ticket = 0;
+    if (delegate && delegate->owner == child) {
+        delegate->owner = 0;
+        delegate->issuer.ticket = 0;
+    }
     remove_principal(child);
     printf("[launcher] reap owner=%u\n", child);
     return 0;

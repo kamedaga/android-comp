@@ -51,9 +51,10 @@ local function start(role)
     return guest("--quiet-startup", "--block-suspend",
                  "--env", "CAPCOMP_COMPACT_LOG=1")
   end
+  if role == "boot" then return guest("--boot-log") end
   if role == "legacy" then
     caps.linux_sockets = loader:create_namespace({}):m("rws")
-    return guest("--compact-log", "--zygote-sockets",
+    return guest("--compact-log", "--sys-nice", "--task-profile", "HighPerformance", "--zygote-sockets",
                  "--netd-sockets", "--seqpacket-socket", "lmkd")
   end
   if role == "writer" then
@@ -76,10 +77,11 @@ local function wait(role, task)
   print(string.format("[capcomp-result] case=%s status=%s", role, tostring(status)))
   if status ~= 0 then failed = failed + 1 end
 end
+wait("boot", start("boot"))
 wait("legacy", start("legacy"))
 wait("app", start("app"))
 local writer = start("writer")
 local reader = start("reader")
 wait("writer", writer)
 wait("reader", reader)
-print(string.format("[capcomp-suite] complete cases=4 failed=%d", failed))
+print(string.format("[capcomp-suite] complete cases=5 failed=%d", failed))

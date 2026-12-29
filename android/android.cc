@@ -1,6 +1,7 @@
 #include "android.h"
 #include "bpf.h"
 #include "cgroup.h"
+#include "task_profiles.h"
 #include "launch.h"
 #include "memfd.h"
 #include "properties.h"
@@ -15,7 +16,10 @@ static void initialize(Thread_state &thread, Environment *environment)
     auto &fs = *thread.filesystem;
     fs.root->privileged_xattr = "security.selinux";
     init_ram_files(fs, "data", "data.dirs");
+    if (fs.ram && fs.ram->data.count("data/misc/vold/mnt"))
+        fs.binds.emplace_back("mnt", "data/misc/vold/mnt");
     configure_launcher(thread, environment);
+    initialize_profiles(thread);
     if (L4Re::Env::env()->get_cap<void>("xtables").is_valid()) {
         auto &caps = android_setup().inherited;
         caps.push_back({"xtables", L4_CAP_FPAGE_RW});
@@ -25,7 +29,8 @@ static void initialize(Thread_state &thread, Environment *environment)
     if (environment || L4Re::Env::env()->get_cap<void>("prop_update").is_valid())
         initialize_properties(*fs.root);
     initialize_sockets(thread, environment);
-    if (environment && compact_android_log) android_setup().settings |= Compact_log;
+    if (environment)
+        android_setup().settings |= static_cast<uint64_t>(android_log_mode);
 }
 
 Guest_setup &android_setup()
@@ -54,6 +59,7 @@ __attribute__((constructor)) static void load_android()
         }
         return linux_syscall(thread, r);
     });
+    for (auto number : {141, 142, 144}) register_syscall(number, profile_priority);
     register_syscall(41, android_socket);
     register_syscall(321, [](Thread_state &thread, Registers &r) { return bpf_call(thread, r); });
     register_syscall(72, bpf_fcntl);
@@ -68,8 +74,10 @@ __attribute__((constructor)) static void load_android()
     register_syscall(2, android_open);     // open
     register_syscall(257, android_open);   // openat
     register_syscall(42, android_connect);
+    register_syscall(49, android_bind);
     register_syscall(137, android_statfs);
     register_syscall(272, android_mount);  // unshare
     register_syscall(165, android_mount);  // mount
+    register_syscall(166, android_mount);  // umount2
 }
 }

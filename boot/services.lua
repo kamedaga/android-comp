@@ -8,6 +8,11 @@ end
 return {
   {name = "sm", pid = 1, label = "sm-self",
    target = "servicemanager", process = 8, memory = 64},
+  -- fork時のDataspaceはZygoteが作るため、各アプリの初回書込みで複製されるページもこの枠に入る。
+  -- 他サービスの起動とZygoteの動的リンク・事前読込を重ねるため、smの直後に起動する。
+  {name = "zygote", zygote = true, pid = 101, uid = 0, label = "sm-zygote",
+   target = "app_process64", memory = 2560,
+   process = 1024},
   {name = "hwsm", pid = 72, uid = 1000, label = "sm-hwsm",
    target = "hwservicemanager", archive = "hwsm.tar",
    process = 8, memory = 64},
@@ -20,6 +25,12 @@ return {
    process = 16, memory = 128},
   {name = "audio", pid = 85, uid = 1041, label = "sm-audio",
    target = "audioserver", archive = "audio.tar",
+   process = 16, memory = 128},
+  {name = "camhal", pid = 70, uid = 1047, label = "sm-camhal",
+   vendor = true, target = "android.hardware.camera.provider.ranchu", archive = "camhal.tar",
+   process = 16, memory = 192},
+  {name = "camera", pid = 71, uid = 1047, label = "sm-camera",
+   target = "cameraserver", archive = "cameraserver.tar",
    process = 16, memory = 128},
   {name = "media", pid = 77, uid = 1013, label = "sm-media",
    target = "mediaserver", archive = "mediaserver.tar",
@@ -38,7 +49,7 @@ return {
    target = "android.hardware.graphics.composer3-service.ranchu", vendor = true, archive = "hwc.tar",
    memory = 128, process = 16},
   {name = "sf", pid = 91, uid = 1000, label = "sm-sf",
-   target = "surfaceflinger", archive = "sf.tar", memory = 256, process = 32},
+   target = "surfaceflinger", sys_nice = true, task_profile = "HighPerformance", archive = "sf.tar", memory = 256, process = 32},
   {name = "apexd", pid = 96, uid = 0, label = "sm-apexd",
    target = "apexd", archive = "apexd.tar", process = 8, memory = 128},
   hal_task("suspend", 97, 1000, "android.system.suspend-service", {system = true, archive = "suspend.tar"}),
@@ -62,8 +73,4 @@ return {
    target = "installd", dirs = "data.dirs", archive = "installd.tar", process = 8, memory = 64},
   hal_task("health", 98, 1000, "android.hardware.health-service.example", {vendor = true, archive = "health.tar"}),
   hal_task("lights", 95, 9999, "android.hardware.lights-service.example", {vendor = true, archive = "lights.tar"}),
-  -- fork時のDataspaceはZygoteが作るため、各アプリの初回書込みで複製されるページもこの枠に入る。
-  {name = "zygote", zygote = true, pid = 101, uid = 0, label = "sm-zygote",
-   target = "app_process64", memory = 2560,
-   process = 1024},
 }

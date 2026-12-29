@@ -3,9 +3,23 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/epoll.h>
 
 #define CHECK(condition) do { if (!(condition)) return __LINE__ + 20; } while (0)
+
+struct Reader {
+    int fd;
+    int started;
+    char byte;
+};
+
+static void *read_tcp(void *arg)
+{
+    struct Reader *reader = arg;
+    __atomic_store_n(&reader->started, 1, __ATOMIC_RELEASE);
+    return read(reader->fd, &reader->byte, 1) == 1 ? arg : NULL;
+}
 
 int main(int argc, char **argv)
 {
@@ -43,7 +57,12 @@ int main(int argc, char **argv)
     CHECK(poll(&p, 1, 500) == 1 && (p.revents & POLLIN));
     CHECK(read(peer, &c, 1) == 1 && c == 'T');
     CHECK(send(peer, "R", 1, 0) == 1 && recv(client, &c, 1, 0) == 1 && c == 'R');
-    CHECK(!close(client) && !close(peer) && !close(listener));
+    // TCP受信が待機中でも別スレッドでUDPを送受信し、最後にTCPの待機を解除する。
+    struct Reader reader = {.fd = peer};
+    pthread_t worker;
+    CHECK(!pthread_create(&worker, NULL, read_tcp, &reader));
+    while (!__atomic_load_n(&reader.started, __ATOMIC_ACQUIRE))
+        usleep(1000);
 
     int udp = socket(AF_INET6, SOCK_DGRAM, 0);
     CHECK(udp >= 0);
@@ -60,5 +79,9 @@ int main(int argc, char **argv)
     CHECK(!close(ep));
     CHECK(recvfrom(udp, &c, 1, 0, NULL, NULL) == 1 && c == 'U');
     CHECK(!close(udp));
+    CHECK(write(client, "X", 1) == 1);
+    void *result;
+    CHECK(!pthread_join(worker, &result) && result == &reader && reader.byte == 'X');
+    CHECK(!close(client) && !close(peer) && !close(listener));
     return 11;
 }

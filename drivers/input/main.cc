@@ -1,7 +1,5 @@
 #include <input_protocol.h>
 #include "../virtio_pci.h"
-#include <l4/re/util/unique_cap>
-#include <l4/sys/irq>
 #include <cstdio>
 #include <ctime>
 #include <new>
@@ -65,22 +63,13 @@ struct Queue {
 
 struct Device {
     L4Re::Util::Unique_cap<L4Re::Dataspace> memory = allocate<L4Re::Dataspace>();
-    L4Re::Util::Unique_cap<L4::Irq> irq = allocate<L4::Irq>();
+    Pci_irq irq;
     L4::Cap<L4::Irq> wake;
-    volatile uint8_t *isr;
     volatile uint16_t *notify;
     Queue *queue;
     Ring *ring;
     uint16_t consumed = 0;
-    unsigned line, kind;
-    bool via_icu;
-    L4::Cap<L4::Icu> icu;
-
-    void unmask()
-    {
-        auto tag = via_icu ? icu->unmask(line) : irq->unmask();
-        chksys(l4_ipc_error(tag, l4_utcb()), "Unmask input IRQ");
-    }
+    unsigned kind;
 
     void start(Pci const &pci, volatile Common &cfg, L4::Cap<L4Re::Dma_space> dma,
                L4::Cap<L4::Icu> controller, Ring *rings, unsigned label)
@@ -102,7 +91,6 @@ struct Device {
             for (unsigned i = 0; i < size; ++i)
                 ring->keys[i] = config[8 + i];
         }
-        isr = reinterpret_cast<volatile uint8_t *>(pci.map(pci.isr, 1));
         auto bytes = l4_round_page(2 * sizeof(Queue));
         chksys(env->mem_alloc()->alloc(bytes, memory.get(), L4Re::Mem_alloc::Continuous
                                       | L4Re::Mem_alloc::Pinned), "Allocate input queues");
@@ -117,14 +105,7 @@ struct Device {
         notify = pci.notification(cfg.notify_offset);
         queue[1].setup(cfg, 1, base + sizeof(Queue));
 
-        unsigned char trigger, polarity;
-        icu = controller;
-        line = chksys(pci.irq_enable(&trigger, &polarity), "Route input IRQ");
-        chksys(l4_error(env->factory()->create(irq.get())), "Create input IRQ");
-        via_icu = chksys(l4_error(icu->bind(line, irq.get())), "Bind input IRQ");
-        chksys(l4_error(irq->bind_thread(L4::Ipc::make_cap(env->main_thread(), L4_CAP_FPAGE_RWS),
-                                         label)), "Attach input IRQ");
-        unmask();
+        auto line = irq.bind(pci, controller, label);
         cfg.status = Pci::Ack | Pci::Driver | Pci::Features_ok | Pci::Ready;
         *notify = 0;
         printf("Virtio input: %s IRQ %u\n", kind == Touch ? "tablet" : "keyboard", line);
@@ -158,7 +139,7 @@ struct Device {
 
     void handle()
     {
-        (void)*isr;
+        irq.acknowledge();
         auto &q = *queue;
         uint16_t next = q.avail.index;
         while (consumed != __atomic_load_n(&q.used.index, __ATOMIC_ACQUIRE)) {
@@ -169,7 +150,7 @@ struct Device {
         }
         __atomic_store_n(&q.avail.index, next, __ATOMIC_SEQ_CST);
         *notify = 0;
-        unmask();
+        irq.unmask();
     }
 };
 }
@@ -179,10 +160,7 @@ int main()
     auto env = L4Re::Env::env();
     auto bus = chkcap(env->get_cap<L4vbus::Vbus>("vbus"));
     auto root = bus->root();
-    L4vbus::Icu controller;
-    auto icu = allocate<L4::Icu>();
-    chksys(root.device_by_hid(&controller, "L40009"), "Find input ICU");
-    chksys(controller.vicu(icu.get()), "Get input ICU");
+    auto icu = get_icu(root);
     auto ds = chkcap(env->get_cap<L4Re::Dataspace>("input_events"));
     auto rings = new (attach(ds, Devices * 8192)) Ring[Devices]{};
     auto dma = allocate<L4Re::Dma_space>();

@@ -35,7 +35,8 @@ for i, name in ipairs(maps) do
     stats["map_netd_" .. name] = gate:m("rw")
   end
 end
-local server = loader:startv({caps = service}, "rom/android-network", table.unpack(maps))
+local scheduler = android and android.scheduler
+local server = loader:startv({caps = service, scheduler = scheduler and scheduler:m("rs")}, "rom/android-network", table.unpack(maps))
 local bpffs = ns({netd_shared = pins, netd_readonly = {}, net_private = {}, net_shared = clat,
                   tethering = {}, memevents = {}, vendor = {}, loader = {}})
 local function start(name, pid)
@@ -70,7 +71,7 @@ local function start(name, pid)
   if name == "netd" then table.insert(args, "--netd-sockets") end
   return launch.service(owner, name, caps, args, nil, log, function(status)
     print("network: " .. name .. " exited with " .. tostring(status))
-  end)
+  end, {scheduler = scheduler and scheduler:m("rs")})
 end
 
 -- Mapをpinしてからnetdを起動する。常駐するnetdの終了は起動側で待たない。

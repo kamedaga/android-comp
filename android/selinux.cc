@@ -48,7 +48,7 @@ struct Rule {
     }
 };
 
-struct Access final : File_ops {
+struct Rule_set {
     std::map<Rule::Key, unsigned> masks;
     bool load(File_object const &rules)
     {
@@ -62,7 +62,29 @@ struct Access final : File_ops {
         }
         return true;
     }
+};
 
+// Filesロック内。名前空間の検索は毎回行い、同じ不変ファイルを開いたときだけ
+// 解析済みの規則を再利用する。元のファイルはキャッシュから追い出せるようにする。
+std::shared_ptr<Rule_set const> parse_rules(std::shared_ptr<File_object> const &file, bool immutable)
+{
+    static std::weak_ptr<File_object> source;
+    static std::shared_ptr<Rule_set const> cached;
+    if (immutable && source.lock() == file)
+        return cached;
+    auto rules = std::make_shared<Rule_set>();
+    if (!rules->load(*file))
+        return {};
+    if (immutable) {
+        source = file;
+        cached = rules;
+    }
+    return rules;
+}
+
+struct Access final : File_ops {
+    std::shared_ptr<Rule_set const> rules;
+    // 判定結果と読取り位置はopenごとに独立させる。
     std::string decision;
     size_t offset = 0;
 
@@ -70,8 +92,8 @@ struct Access final : File_ops {
     {
         size_t bytes = std::min<size_t>(r.rdx, decision.size() - offset);
         if (!bytes) return 0;
-        if (!thread.process->address_space->writable(r.rsi, bytes)) return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rsi), decision.data() + offset, bytes);
+        if (!Guest_access(*thread.process->address_space).copy_out(r.rsi, decision.data() + offset, bytes))
+            return -EFAULT;
         offset += bytes;
         return bytes;
     }
@@ -83,14 +105,13 @@ long Access::write(Thread_state &thread, Registers const &r)
 {
     if (!r.rdx || r.rdx >= 512)
         return -EINVAL;
-    if (!thread.process->address_space->readable(r.rsi, r.rdx))
-        return -EFAULT;
     char request[512];
-    std::memcpy(request, reinterpret_cast<void const *>(r.rsi), r.rdx);
+    if (!Guest_access(*thread.process->address_space).copy_in(request, r.rsi, r.rdx))
+        return -EFAULT;
     Rule rule;
     if (!rule.parse({request, r.rdx})) return -EINVAL;
-    auto it = masks.find(rule.key);
-    unsigned allowed = it == masks.end() ? 0 : it->second;
+    auto it = rules->masks.find(rule.key);
+    unsigned allowed = it == rules->masks.end() ? 0 : it->second;
     // 読み返す形式はallowed, decided, auditallow, auditdeny, seqno, flags。
     char reply[80];
     std::snprintf(reply, sizeof(reply), "%x ffffffff 0 ffffffff 1 0\n", allowed);
@@ -107,17 +128,22 @@ struct Attribute final : File_ops {
         auto &space = *thread.process->address_space;
         if (current) {
             if (r.rdx != current->size && r.rdx != current->size + 1) return -EPERM;
-            if (!space.readable(r.rsi, r.rdx)) return -EFAULT;
-            auto text = reinterpret_cast<char const *>(r.rsi);
+            Guest_access access(space);
+            auto text = static_cast<char const *>(access.input(r.rsi, r.rdx));
+            if (!text) return -EFAULT;
             if (std::memcmp(text, current->data, current->size) || (r.rdx > current->size && text[current->size]))
                 return -EPERM;
             return r.rdx;
         }
         if (thread.process->identity.uid.effective) return -EPERM;
         if (r.rdx > Page_size) return -E2BIG;
-        if (r.rdx && !space.readable(r.rsi, r.rdx)) return -EFAULT;
+        Guest_access access(space);
         std::string_view label;
-        if (r.rdx) label = {reinterpret_cast<char const *>(r.rsi), r.rdx};
+        if (r.rdx) {
+            auto text = static_cast<char const *>(access.input(r.rsi, r.rdx));
+            if (!text) return -EFAULT;
+            label = {text, r.rdx};
+        }
         if (!label.empty() && label.back() == '\0') label.remove_suffix(1);
         if (label.find('\0') != label.npos || (!label.empty() && label.compare(0, 11, "u:object_r:")))
             return -EINVAL;
@@ -157,7 +183,8 @@ long open_selinux(Thread_state &thread, std::string const &name, unsigned flags)
             file->directory_entries = {"add", "find", "list"};
         } else {
             auto access = std::make_shared<Access>();
-            if (!access->load(*rules)) return -EINVAL;
+            access->rules = parse_rules(rules, root.immutable);
+            if (!access->rules) return -EINVAL;
             file->ops = access;
         }
     }

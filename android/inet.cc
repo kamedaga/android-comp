@@ -8,7 +8,7 @@
 #include <fcntl.h>
 #include <cstring>
 #include <algorithm>
-#include <l4/util/util.h>
+#include <ctime>
 
 namespace Capcomp {
 using Peer = L4Re::Util::Unique_cap<Inet>;
@@ -18,6 +18,7 @@ struct Inet_file final : File_ops {
     int64_t poll_interval_ns() const override { return control_family ? 0 : 1000000; }
     unsigned events() override
     {
+        if (control_family) return 0;
         Inet_message in{}, out{};
         in.op = 7;
         in.id = id;
@@ -68,6 +69,7 @@ static long install(Thread_state &thread, std::shared_ptr<Peer> peer, unsigned i
 
 long android_socket(Thread_state &thread, Registers &r)
 {
+    if (r.rdi == 40 /* AF_VSOCK */ && !r.rdx) return open_camera_sensor(thread, r.rsi);
     if (r.rdi != AF_INET && r.rdi != AF_INET6 && r.rdi != AF_KEY) return linux_syscall(thread, r);
     Inet_message in{}, out{};
     in.op = r.rax;
@@ -80,12 +82,16 @@ long android_socket(Thread_state &thread, Registers &r)
         L4Re::Env::env()->get_cap<void>("xtables").is_valid())
         return install(thread, {}, 0, r.rsi, r.rdi);
     auto peer = std::make_shared<Peer>();
-    long error = connect_network(*peer);
-    if (error) return error;
     in.arg = r.rdi;
     in.flags = r.rsi & 15;
     in.id = r.rdx;
-    error = (*peer)->request(in, out);
+    long error;
+    {
+        State_release unlock;
+        error = connect_network(*peer);
+        if (!error)
+            error = (*peer)->request(in, out);
+    }
     return error ? error : install(thread, peer, out.id, r.rsi);
 }
 
@@ -107,8 +113,7 @@ long Inet_file::socket_call(Thread_state &thread, Registers const &r)
     switch (in.op) {
     case 42: case 49:
         if (r.rdx > sizeof(in.address)) return -EINVAL;
-        if (!space.readable(r.rsi, r.rdx)) return -EFAULT;
-        memcpy(in.address, reinterpret_cast<void *>(r.rsi), r.rdx);
+        if (!Guest_access(space).copy_in(in.address, r.rsi, r.rdx)) return -EFAULT;
         in.address_length = r.rdx;
         break;
     case 288:
@@ -129,8 +134,7 @@ long Inet_file::socket_call(Thread_state &thread, Registers const &r)
             size_ptr = r.r9;
         } else if (in.op == 44 && r.r8) {
             if (r.r9 > sizeof(in.address)) return -EINVAL;
-            if (!space.readable(r.r8, r.r9)) return -EFAULT;
-            memcpy(in.address, reinterpret_cast<void *>(r.r8), r.r9);
+            if (!Guest_access(space).copy_in(in.address, r.r8, r.r9)) return -EFAULT;
             in.address_length = r.r9;
         }
         in.op = send ? 44 : 45;
@@ -138,18 +142,16 @@ long Inet_file::socket_call(Thread_state &thread, Registers const &r)
         if (!r.rdx && !datagram) return 0;
         in.length = std::min<size_t>(r.rdx, sizeof(in.data));
         if (send && in.length) {
-            if (!space.readable(r.rsi, in.length)) return -EFAULT;
-            memcpy(in.data, reinterpret_cast<void *>(r.rsi), in.length);
+            if (!Guest_access(space).copy_in(in.data, r.rsi, in.length)) return -EFAULT;
         }
         break;
     }
     case 48: case 50: break;
     case 54:
         if (r.r8 > sizeof(in.data)) return -EINVAL;
-        if (!space.readable(r.r10, r.r8)) return -EFAULT;
+        if (!Guest_access(space).copy_in(in.data, r.r10, r.r8)) return -EFAULT;
         in.flags = r.rdx;
         in.length = r.r8;
-        memcpy(in.data, reinterpret_cast<void *>(r.r10), in.length);
         break;
     case 55:
         option = true;
@@ -166,40 +168,66 @@ long Inet_file::socket_call(Thread_state &thread, Registers const &r)
         if (dest) {
             if (!space.writable(size_ptr, sizeof(unsigned))) return -EFAULT;
             unsigned capacity;
-            memcpy(&capacity, reinterpret_cast<void *>(size_ptr), sizeof(capacity));
+            if (!Guest_access(space).load(size_ptr, capacity)) return -EFAULT;
             unsigned bytes = std::min<unsigned>(capacity, option ? sizeof(out.data) : sizeof(out.address));
             if (bytes && !space.writable(dest, bytes)) return -EFAULT;
         }
         if (in.op == 45 && in.length && !space.writable(r.rsi, in.length)) return -EFAULT;
-        error = (*peer)->request(in, out);
+        // fileがpeerとソケットIDを保持する。IPCにはnativeバッファだけを渡す。
+        {
+            State_release unlock;
+            error = (*peer)->request(in, out);
+        }
         if (!wait || (error != -EAGAIN && error != -EINPROGRESS && error != -EALREADY)) break;
         if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
-        runtime_unlock();
-        l4_sleep(1);
-        runtime_lock();
+        // ネットワークTaskの再試行待ちはforkの安全点。終了とsignalは期限前でも起こせる。
+        timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += 1000000;
+        if (deadline.tv_nsec >= 1000000000) {
+            ++deadline.tv_sec;
+            deadline.tv_nsec -= 1000000000;
+        }
+        Wait_queue retry;
+        retry.wait(thread, &deadline);
+        if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
         if (in.op == 42) {
             // 再connectせず、非同期接続の完了をサーバー側で確認する。
             in.op = 0;
         }
     }
     if (error) return error;
-    if (dest) {
-        if (!space.writable(size_ptr, 4)) return -EFAULT;
+    auto copy_address = [&]() -> long {
+        Guest_access access(space);
+        if (!access.output(size_ptr, sizeof(unsigned))) return -EFAULT;
         unsigned length = option ? out.length : out.address_length;
         if (length > (option ? sizeof(out.data) : sizeof(out.address))) return -EIO;
         unsigned capacity;
-        memcpy(&capacity, reinterpret_cast<void *>(size_ptr), 4);
+        if (!access.load(size_ptr, capacity)) return -EFAULT;
         auto bytes = std::min(capacity, length);
-        if (bytes && !space.writable(dest, bytes)) return -EFAULT;
-        memcpy(reinterpret_cast<void *>(dest), option ? out.data : out.address, bytes);
+        if (!access.copy_out(dest, option ? out.data : out.address, bytes)) return -EFAULT;
         if (option) length = bytes;
-        memcpy(reinterpret_cast<void *>(size_ptr), &length, 4);
+        if (!access.store(size_ptr, length)) return -EFAULT;
+        return 0;
+    };
+    if (dest) {
+        long result = copy_address();
+        if (result < 0) {
+            // accept後に出力先が消えた場合、未公開の子ソケットだけを閉じる。
+            if (in.op == 43) {
+                Inet_message close{}, ignored{};
+                close.op = 3;
+                close.id = out.id;
+                State_release unlock;
+                (*peer)->request(close, ignored);
+            }
+            return result;
+        }
     }
     if (in.op == 43) return install(thread, peer, out.id, r.rax == 288 ? r.r10 : 0);
     if (in.op == 45 && out.length) {
         unsigned bytes = std::min(out.length, in.length);
-        if (!space.writable(r.rsi, bytes)) return -EFAULT;
-        memcpy(reinterpret_cast<void *>(r.rsi), out.data, bytes);
+        if (!Guest_access(space).copy_out(r.rsi, out.data, bytes)) return -EFAULT;
     }
     return !option && (in.op == 44 || in.op == 45) ? out.length : 0;
 }

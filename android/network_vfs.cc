@@ -87,8 +87,8 @@ struct Setting final : File_ops {
         auto &space = *thread.process->address_space;
         if ((description->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
         if (!r.rdx || r.rdx > 2) return -EINVAL;
-        if (!space.readable(r.rsi, r.rdx)) return -EFAULT;
-        auto text = reinterpret_cast<char const *>(r.rsi);
+        char text[2];
+        if (!Guest_access(space).copy_in(text, r.rsi, r.rdx)) return -EFAULT;
         if (*text != value || (r.rdx == 2 && text[1] != '\n')) return -EOPNOTSUPP;
         return r.rdx;
     }

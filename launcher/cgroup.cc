@@ -75,7 +75,13 @@ l4_ret_t Principal::op_group(Launcher::Rights, unsigned op, Capcomp::Group_path 
             s.resize(std::max<size_t>(1, s.rfind('/')));
         visible.insert("/");
     };
+    Principal *assigned = nullptr;
     for (auto const &p : principals) {
+        if (p.second->group_manager == owner) {
+            auto group = assigned_group(p.second->identity);
+            add(group);
+            if (path == group) assigned = p.second.get();
+        }
         if (!manages_groups && p.first != owner)
             continue;
         add(assigned_group(p.second->identity));
@@ -87,7 +93,7 @@ l4_ret_t Principal::op_group(Launcher::Rights, unsigned op, Capcomp::Group_path 
         if (manages_groups || s == "/apps" || s == "/system")
             add(s);
 
-    bool can_move = manages_groups || (phase != Ready && path == assigned_group(identity));
+    bool can_move = manages_groups || assigned || (phase != Ready && path == assigned_group(identity));
     if (can_move)
         flags |= Capcomp::Can_move;
     if (action == Op::Create) {
@@ -119,6 +125,12 @@ l4_ret_t Principal::op_group(Launcher::Rights, unsigned op, Capcomp::Group_path 
                 return copy(std::to_string(p.second->identity.pid));
         return 0;
     case Op::Move: {
+        // 予約の発行元にも、当該 PID をその UID/PID の枝に移す操作だけを認める。
+        if (assigned && assigned->identity.pid == arg) {
+            assigned->group = path;
+            return 0;
+        }
+        if (assigned && !manages_groups) return -EPERM;
         if (!can_move || (!manages_groups && arg && arg != identity.pid))
             return -EPERM;
         auto target = by_pid(arg);

@@ -43,7 +43,7 @@ struct App_issuer : L4::Kobject_t<App_issuer, L4::Kobject, 0x5a6a> {
 // Launcher が子へ直接配置した初期オブジェクト。親に返すのは名前と位置だけ。
 struct Spawn_reply {
     unsigned owner, uid, inherit_suspend, count;
-    struct Entry { unsigned slot; char name[16]; } caps[18];
+    struct Entry { unsigned slot; char name[16]; } caps[20];
 
     // Native_task の標準 allocator と同じスロットを使い、他の名前は標準領域の後に置く。
     static unsigned slot_for(char const *name, unsigned index)

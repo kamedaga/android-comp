@@ -71,6 +71,7 @@ local function run()
 
     local guest, id = principal(case[1], i + 10, "u:r:untrusted_app:s0")
     local client_caps = policy.guest(8)
+    client_caps.linux_process = policy.memory(8) -- TCP受信スレッド用
     client_caps.launcher, client_caps.network = guest, network:m("r")
     local status = launch.start("socket-linux", client_caps, nil, android and {"blocked-port"} or {}):wait()
     L4.remove_task(id)

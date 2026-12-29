@@ -1,4 +1,5 @@
 #include "task.h"
+#include "execution.h"
 #include "launch.h"
 #include "cgroup.h"
 #include "bpf.h"
@@ -224,11 +225,11 @@ static long program_call(Thread_state &thread, unsigned cmd, Registers const &r,
         auto capacity = a.count;
         a.count = result ? 1 : 0;
         a.flags = 0;
-        memcpy(reinterpret_cast<void *>(r.rsi), &a, 28);
+        Guest_access access(*thread.process->address_space);
+        if (!access.copy_out(r.rsi, &a, 28)) return -EFAULT;
         if (result && a.ids) {
             if (!capacity) return -ENOSPC;
-            if (!thread.process->address_space->writable(a.ids, sizeof(result))) return -EFAULT;
-            memcpy(reinterpret_cast<void *>(a.ids), &result, sizeof(result));
+            if (!access.store(a.ids, result)) return -EFAULT;
         }
     }
     return 0;
@@ -239,13 +240,14 @@ static long object_info(Thread_state &thread, Registers const &r)
     struct Info { unsigned fd, length; uint64_t data; };
     auto &space = *thread.process->address_space;
     if (r.rdx < sizeof(Info) || !space.writable(r.rsi, sizeof(Info))) return -EFAULT;
-    auto attr = reinterpret_cast<Info *>(r.rsi);
-    auto file = thread.files->get(attr->fd);
+    Info attr;
+    if (!Guest_access(space).load(r.rsi, attr)) return -EFAULT;
+    auto file = thread.files->get(attr.fd);
     if (!file) return -EBADF;
     auto map = map_of(*file);
     if (!map || !map->btf.empty()) return -EINVAL;
-    auto length = std::min<size_t>(attr->length, sizeof(Map_info));
-    if (!space.writable(attr->data, length)) return -EFAULT;
+    auto length = std::min<size_t>(attr.length, sizeof(Map_info));
+    if (!space.writable(attr.data, length)) return -EFAULT;
     Map_info info = map->info;
     if (map->program) {
         info = {map->program_type, map->program, 0, 0, 0, 0};
@@ -253,8 +255,11 @@ static long object_info(Thread_state &thread, Registers const &r)
         if (pins.is_valid() && pins->lengths(map->program, info.limit, info.flags) < 0)
             return -EIO;
     }
-    memcpy(reinterpret_cast<void *>(attr->data), &info, length);
-    attr->length = length;
+    Guest_access access(space);
+    attr.length = length;
+    if (!access.copy_out(attr.data, &info, length)
+        || !access.store(r.rsi + offsetof(Info, length), attr.length))
+        return -EFAULT;
     return 0;
 }
 
@@ -271,7 +276,7 @@ static long load_program(Thread_state &thread, uint8_t const *bytes, unsigned si
     for (unsigned i = 0; i < a.count;) {
         Instructions code{};
         unsigned n = std::min<unsigned>(a.count - i, std::size(code.words));
-        memcpy(code.words, reinterpret_cast<void *>(a.instructions + i * 8), n * 8);
+        if (!Guest_access(space).copy_in(code.words, a.instructions + i * 8, n * 8)) return -EFAULT;
         for (unsigned j = 0; j < n; ++j) {
             auto &word = code.words[j];
             if ((word & 0xf0ff) != 0x1018) continue;
@@ -331,10 +336,9 @@ static long load_btf(Thread_state &thread, uint8_t const *bytes, unsigned size)
     struct Btf { uint64_t data, log; unsigned length; } a{};
     memcpy(&a, bytes, std::min<size_t>(size, sizeof(a)));
     if (a.length < 24 || a.length > 1024 * 1024) return -EINVAL;
-    if (!space.readable(a.data, a.length)) return -EFAULT;
     auto map = std::make_shared<Bpf_map>();
-    auto data = reinterpret_cast<uint8_t const *>(a.data);
-    map->btf.assign(data, data + a.length);
+    map->btf.resize(a.length);
+    if (!Guest_access(space).copy_in(map->btf.data(), a.data, a.length)) return -EFAULT;
     struct Header { uint16_t magic; uint8_t version, flags; unsigned size, types, type_len, strings, str_len; } h;
     memcpy(&h, map->btf.data(), sizeof(h));
     if (h.magic != 0xeb9f || h.version != 1 || h.flags || h.size < sizeof(h) ||
@@ -392,8 +396,8 @@ long bpf_call(Thread_state &thread, Registers const &r)
     unsigned cmd = r.rdi, size = r.rdx;
     if (size > 4096) return -E2BIG;
     auto &space = *thread.process->address_space;
-    if (!space.readable(r.rsi, size)) return -EFAULT;
-    auto bytes = reinterpret_cast<uint8_t const *>(r.rsi);
+    uint8_t bytes[4096];
+    if (!Guest_access(space).copy_in(bytes, r.rsi, size)) return -EFAULT;
     size_t used;
     switch (cmd) {
     case 0: return create_map(thread, bytes, size);
@@ -421,7 +425,8 @@ long bpf_call(Thread_state &thread, Registers const &r)
     }
     Element attr{};
     memcpy(&attr, bytes, std::min<size_t>(size, sizeof(attr)));
-    auto file = thread.files->get(attr.fd);
+    // 外部MapへのIPC中にfdが閉じられても、取得済みのオブジェクトを保持する。
+    auto file = thread.files->share(attr.fd);
     if (!file)
         return -EBADF;
     auto map = map_of(*file);
@@ -433,9 +438,8 @@ long bpf_call(Thread_state &thread, Registers const &r)
 
     Map_bytes key{}, value{};
     if (cmd != Next || attr.key) {
-        if (!space.readable(attr.key, map->info.keys))
+        if (!Guest_access(space).copy_in(key.data, attr.key, map->info.keys))
             return -EFAULT;
-        memcpy(key.data, reinterpret_cast<void const *>(attr.key), map->info.keys);
     }
     unsigned index = 0;
     memcpy(&index, key.data, sizeof(index));
@@ -443,18 +447,20 @@ long bpf_call(Thread_state &thread, Registers const &r)
         if (cmd == Delete) return -EINVAL;
         if (cmd != Next && index >= map->info.limit) return cmd == Update ? -E2BIG : -ENOENT;
     }
-    if (cmd == Delete)
+    if (cmd == Delete) {
+        State_release unlock;
         return map->gate->erase(key);
+    }
     if (cmd == Update) {
-        if (!space.readable(attr.value, map->info.values))
+        if (!Guest_access(space).copy_in(value.data, attr.value, map->info.values))
             return -EFAULT;
-        memcpy(value.data, reinterpret_cast<void const *>(attr.value), map->info.values);
         if (!map->array.empty()) {
             if (attr.flags > 2) return -EINVAL;
             if (attr.flags == 1) return -EEXIST;
             map->array[index] = value;
             return 0;
         }
+        State_release unlock;
         return map->gate->update(key, value, attr.flags);
     }
 
@@ -467,12 +473,15 @@ long bpf_call(Thread_state &thread, Registers const &r)
             if (index == map->info.limit) return -ENOENT;
             memcpy(value.data, &index, sizeof(index));
         } else value = map->array[index];
-        memcpy(reinterpret_cast<void *>(attr.value), value.data, length);
-        return 0;
+        return Guest_access(space).copy_out(attr.value, value.data, length) ? 0 : -EFAULT;
     }
-    long result = cmd == Next ? map->gate->next(!attr.key, key, value) : map->gate->lookup(key, value);
-    if (!result)
-        memcpy(reinterpret_cast<void *>(attr.value), value.data, length);
+    long result;
+    {
+        State_release unlock;
+        result = cmd == Next ? map->gate->next(!attr.key, key, value) : map->gate->lookup(key, value);
+    }
+    if (!result && !Guest_access(space).copy_out(attr.value, value.data, length))
+        return -EFAULT;
     return result;
 }
 
@@ -483,9 +492,8 @@ long bpf_fcntl(Thread_state &thread, Registers &r)
     auto address = r.rdx;
     auto map = map_of(*file);
     if (!map || !map->btf.empty() || map->program) return -EINVAL;
-    if (!thread.process->address_space->readable(address, sizeof(struct flock))) return -EFAULT;
     struct flock lock;
-    memcpy(&lock, reinterpret_cast<void *>(address), sizeof(lock));
+    if (!Guest_access(*thread.process->address_space).load(address, lock)) return -EFAULT;
     if (lock.l_whence != SEEK_SET || lock.l_pid || lock.l_start < 0 || lock.l_len < 0)
         return -EINVAL;
     if (lock.l_type != F_UNLCK && lock.l_type != F_WRLCK && lock.l_type != F_RDLCK)

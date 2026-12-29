@@ -11,7 +11,7 @@ try:
         require(output.count("[launcher] " + event + " ") == 3, "Unexpected count for " + event)
     for line in ("[launcher] reserved request=", "[launcher] approved owner=",
                  "uid=1000 context=u:r:system_server:s0", "uid=1000 context=u:r:platform_app:s0",
-                 "PASS: fixed child grants.", "PASS: separate grants for same UID."):
+                 "PASS: cross-task profile and priority.", "PASS: fixed child grants.", "PASS: separate grants for same UID."):
         require(line in output, "Missing " + line)
         print(line)
 except (OSError, RuntimeError) as error:

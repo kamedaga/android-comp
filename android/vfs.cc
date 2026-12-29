@@ -1,5 +1,6 @@
 #include "android.h"
 #include "cgroup.h"
+#include "task_profiles.h"
 #include "properties.h"
 #include "ram_files.h"
 #include <l4/re/env>
@@ -51,7 +52,10 @@ long android_open(Thread_state &thread, Registers &r)
     if (name == "system/etc/xtables.lock" && thread.filesystem->temporary &&
         L4Re::Env::env()->get_cap<void>("xtables").is_valid())
         name = "tmp/xtables.lock";
+    if (name == "dev/fuse") return open_volume(thread, args.rdx);
     result = android_directory(thread, name, args.rdx);
+    if (result != -ENOSYS) return result;
+    result = profile_open(thread, name, args.rdx);
     if (result != -ENOSYS) return result;
     result = network_open(thread, args, name);
     if (result != -ENOSYS) return result;
@@ -108,21 +112,22 @@ long android_xattr(Thread_state &thread, Registers &r)
     size_t size = strlen(label) + 1;
     if (!r.r10) return size;
     if (r.r10 < size) return -ERANGE;
-    if (!space.writable(r.rdx, size)) return -EFAULT;
-    memcpy(reinterpret_cast<void *>(r.rdx), label, size);
+    if (!Guest_access(space).copy_out(r.rdx, label, size)) return -EFAULT;
     return size;
 }
 
 long android_stat(Thread_state &thread, std::string const &name, Linux_stat &stat)
 {
-    if (name != "mnt/user/0" && name != "mnt/installer/0")
+    if (long status = profile_stat(name, stat)) return status;
+    if (!external_storage_source(name))
         return network_stat(thread, name, stat);
     std::shared_ptr<File_object> file;
     if (lookup_file(*thread.filesystem->root, name.c_str(), file) != -EISDIR) return 0;
     // vold がユーザー 0 用に用意する外部ストレージの属性。
     stat.mode = 0040710;
-    stat.uid = 2000;
-    stat.gid = 9997;
+    bool pass_through = name == "mnt/pass_through/0";
+    stat.uid = pass_through ? 0 : 2000;
+    stat.gid = pass_through ? 1023 : 9997;
     stat.inode = std::hash<std::string>{}(name);
     return 1;
 }
@@ -132,18 +137,20 @@ long android_statfs(Thread_state &thread, Registers &r)
     std::string name;
     long result = path_at(thread, AT_FDCWD, r.rdi, name);
     if (result < 0) return result;
+    Linux_stat node{};
+    long profile = profile_stat(name, node);
+    if (profile < 0) return profile;
     if (cgroup_path(name)) {
         result = cgroup_mode(name);
         if (result < 0) return result;
-    } else if (name != "sys/fs/selinux") return linux_syscall(thread, r);
+    } else if (!profile && name != "sys/fs/selinux") return linux_syscall(thread, r);
     std::shared_ptr<File_object> status;
-    if (!cgroup_path(name) && lookup_file(*thread.filesystem->root, "sys/fs/selinux/status", status) < 0) return -ENOENT;
+    if (!profile && !cgroup_path(name) && lookup_file(*thread.filesystem->root, "sys/fs/selinux/status", status) < 0) return -ENOENT;
     Linux_statfs stat{};
-    stat.type = cgroup_path(name) ? 0x63677270 : 0xf97cff8c;
+    stat.type = profile ? 0x27e0eb : cgroup_path(name) ? 0x63677270 : 0xf97cff8c;
     stat.block_size = stat.fragment_size = Page_size;
     stat.name_length = 255;
-    if (!thread.process->address_space->writable(r.rsi, sizeof(stat))) return -EFAULT;
-    std::memcpy(reinterpret_cast<void *>(r.rsi), &stat, sizeof(stat));
+    if (!Guest_access(*thread.process->address_space).store(r.rsi, stat)) return -EFAULT;
     return 0;
 }
 

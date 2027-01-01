@@ -4,6 +4,7 @@
 #include <l4/re/error_helper>
 #include <l4/re/util/unique_cap>
 #include <l4/sys/irq>
+#include <l4/sys/cxx/ipc_epiface>
 #include <l4/util/util.h>
 #include <l4/vbus/vbus>
 #include <l4/vbus/vbus_pci>
@@ -139,7 +140,8 @@ class Pci_irq
   bool via_icu;
 
 public:
-  unsigned bind(Pci const &pci, L4::Cap<L4::Icu> controller, l4_umword_t label)
+  unsigned bind(Pci const &pci, L4::Cap<L4::Icu> controller, l4_umword_t label,
+                L4::Registry_iface *registry = nullptr, L4::Epiface *handler = nullptr)
   {
     auto env = L4Re::Env::env();
     icu = controller;
@@ -149,8 +151,12 @@ public:
     irq = L4Re::chkcap(L4Re::Util::make_unique_cap<L4::Irq>());
     chksys(env->factory()->create(irq.get()), "Create PCI IRQ");
     via_icu = chksys(icu->bind(line, irq.get()), "Bind PCI IRQ");
-    auto thread = L4::Ipc::make_cap(env->main_thread(), L4_CAP_FPAGE_RWS);
-    chksys(irq->bind_thread(thread, label), "Attach PCI IRQ");
+    if (registry) {
+      L4Re::chkcap(registry->register_obj(handler, irq.get()), "Register PCI IRQ");
+    } else {
+      auto thread = L4::Ipc::make_cap(env->main_thread(), L4_CAP_FPAGE_RWS);
+      chksys(irq->bind_thread(thread, label), "Attach PCI IRQ");
+    }
     unmask();
     return line;
   }

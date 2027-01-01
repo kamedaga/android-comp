@@ -22,9 +22,13 @@ else:
                "path=/system/bin/bpfloader", "network: netbpfload exited with 0",
                "libnetd_updatable_init success", "path=/system/bin/iptables-restore",
                "path=/system/bin/ip6tables-restore", "Creating child chains",
-               "Setting up FirewallController hooks",
-               "PASS: Android BPF loader, netd hooks and lwIP loopback"]
-    for error in ("network: netd exited with", "iptables error:", "xtables: unsupported"):
+               "Setting up FirewallController hooks", "Initializing RouteController:",
+               "resolv_init: Initializing resolver",
+               "bpffs traffic verified",
+               "PASS: guest rtnetlink, UID isolation and virtio-net UDP/TCP",
+               "PASS: Android BPF loader, netd hooks and Netstack3 loopback"]
+    require(not re.search(r"netd +\| .*Guest exited:", log), f"netd terminated, see {path}")
+    for error in ("Unable to start NetlinkManager", "Failed to initialize RouteController", "network: netd exited with", "iptables error:", "xtables: unsupported"):
         require(error not in log, f"{error}, see {path}")
 for marker in markers:
     require(marker in log, f"Missing {marker}, see {path}")

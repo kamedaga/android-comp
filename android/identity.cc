@@ -69,9 +69,10 @@ long android_set_ids(Thread_state &thread, Registers &r)
     else {
         pending.reset();
         if (app.text[0] && !app.text[sizeof(app.text) - 1])
-            init_app_dirs(*thread.filesystem, app.text, id);
+            init_app_dirs(*thread.filesystem, app.text, id, process.identity.gid.effective);
         // SIM Toolkit と TelephonyProvider は radio UID の同一プロセスで動作する。
-        if (id == 1001) init_app_dirs(*thread.filesystem, "com.android.providers.telephony", id);
+        if (id == 1001)
+            init_app_dirs(*thread.filesystem, "com.android.providers.telephony", id, process.identity.gid.effective);
     }
     return 0;
 }

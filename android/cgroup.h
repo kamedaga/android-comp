@@ -8,6 +8,7 @@ inline bool cgroup_path(std::string const &name)
 }
 
 long cgroup_membership(Thread_state &, std::string const &name, std::string &text);
+std::shared_ptr<File_ops> restore_cgroup_directory(std::string const &name);
 long cgroup_mode(std::string const &name);
 long change_cgroup(std::string const &name, bool remove);
 long open_cgroup(Thread_state &thread, std::string const &name, unsigned flags);

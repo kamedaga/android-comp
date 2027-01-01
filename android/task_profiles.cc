@@ -207,6 +207,18 @@ struct Profile_file final : File_ops {
 };
 }
 
+// JoinCgroup actions for services started directly by the launcher.
+uint32_t service_profile(uint32_t groups, std::string_view name)
+{
+    if (name == "ProcessCapacityHigh") return replace(groups, Cpuset, Foreground);
+    if (name == "ServiceCapacityLow") return replace(groups, Cpuset, System_background);
+    if (name == "CameraServiceCapacity") return replace(groups, Cpuset, Camera);
+    if (name == "CameraServicePerformance") return replace(groups, Cpu, Camera);
+    if (name == "HighPerformance") return replace(groups, Cpu, Foreground);
+    if (name == "MaxPerformance") return replace(groups, Cpu, Top);
+    fail("Unsupported service task profile");
+}
+
 void initialize_profiles(Thread_state &t)
 {
     t.process->sync_scheduling = sync_profile;

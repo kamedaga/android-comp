@@ -73,10 +73,19 @@ struct Spawn_server : L4::Epiface_t<Spawn_server, Spawner> {
 using L4::Ipc::Snd_fpage;
 
 // 起動側が子の終了を待っている間も、ローダーのIPCスレッドで発行要求を受ける。
+struct Commit_server : L4::Epiface_t<Commit_server, L4::Factory, Ned::Foreign_server_object> {
+    L4Re::Util::Ref_cap<L4::Factory>::Cap budget;
+    L4Re::Util::Unique_cap<L4::Factory> reply_slot;
+    l4_ret_t op_create(L4::Factory::Rights, L4::Ipc::Cap<void> &reply, long type,
+                       L4::Ipc::Varg_list<> &&args);
+};
+
 struct Principal : L4::Epiface_t<Principal, Launcher, Ned::Foreign_server_object> {
     unsigned owner;
     Capcomp::Identity identity{};
     std::string group = "/";
+    unsigned next_group_ref = 1;
+    std::map<unsigned, std::string> socket_groups;
     bool manages_groups = false;
     unsigned group_manager = 0;
     l4_ret_t op_hook(Launcher::Rights, unsigned command, Capcomp::Group_path const &path,
@@ -92,6 +101,7 @@ struct Principal : L4::Epiface_t<Principal, Launcher, Ned::Foreign_server_object
     L4Re::Util::Unique_cap<L4::Factory> memory;
     L4Re::Util::Unique_cap<L4Re::Dataspace> tmp;
     std::unique_ptr<Spawn_server> spawner;
+    std::unique_ptr<Commit_server> commit;
     L4Re::Util::Unique_del_cap<L4::Task> task;
 
     long install(Spawn_reply &, char const *name, L4::Cap<void>, L4_cap_fpage_rights rights);
@@ -109,6 +119,7 @@ extern unsigned next_owner;
 void remove_principal(unsigned owner);
 void prune_hooks();
 int add_task(lua_State *);
+int enable_commit(lua_State *);
 int remove_task(lua_State *);
 int enable_spawn(lua_State *);
 int add_app(lua_State *);

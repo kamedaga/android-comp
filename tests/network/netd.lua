@@ -7,9 +7,9 @@ local function run()
   local network = loader:new_channel()
 
   local android = arg[1] == "android"
-  local service, permissions, registry, ports, daemon
+  local service, permissions, registry, ports, daemon, stats
   if android then
-    service, permissions, registry, ports, daemon = assert(loadfile("rom/android-network.lua"))(network)
+    service, permissions, registry, ports, daemon, stats = assert(loadfile("rom/android-network.lua"))(network)
   else
     local issuer = principal(1051, 1, "u:r:netd:s0")
     permissions = loader:new_channel()
@@ -48,6 +48,7 @@ local function run()
       if mode == "android" then pins.map_netd_blocked_ports_map = ports:m("rw") end
       caps.bpffs = loader:create_namespace({netd_shared = pins}):m("r")
     end
+    if mode == "traffic" then caps.bpffs = stats:m("r") end
     local status = launch.start("map-linux", caps, nil, {mode}):wait()
     L4.remove_task(owner)
     assert(status == 0, mode .. " BPF check failed at line " .. tostring(status))
@@ -77,9 +78,24 @@ local function run()
     L4.remove_task(id)
     assert(status == native, "Unexpected Linux socket result: " .. tostring(status))
   end
+  if android then
+    local function test(name, uid, args)
+      local guest, id = principal(uid, 120, uid == 0 and "u:r:netd:s0" or "u:r:untrusted_app:s0")
+      local caps = policy.guest(16)
+      caps.launcher, caps.network = guest, network:m("r")
+      local status = launch.start(name, caps, nil, args):wait()
+      L4.remove_task(id)
+      assert(status == 0, name .. " failed at line " .. tostring(status))
+    end
+    test("route-linux", 10123, {"denied"})
+    test("route-linux", 0, {})
+    test("external-linux", 10123, {assert(io.lines("rom/echo.port")())})
+    manage("traffic")
+    print("PASS: guest rtnetlink, UID isolation and virtio-net UDP/TCP")
+  end
   if daemon then assert(daemon:state() == "running") end
   assert(service:state() == "running")
-  print(android and "PASS: Android BPF loader, netd hooks and lwIP loopback" or "PASS: netd.o on L4Re")
+  print(android and "PASS: Android BPF loader, netd hooks and Netstack3 loopback" or "PASS: netd.o on L4Re")
 end
 
 local ok, reason = pcall(run)

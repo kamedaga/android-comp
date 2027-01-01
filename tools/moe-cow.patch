@@ -1,0 +1,55 @@
+--- a/dataspace_noncont.h
++++ b/dataspace_noncont.h
+@@ -24,6 +24,8 @@
+   {
+     Page_addr_mask = ~((1UL << 12)-1),
+     Page_cow = 0x04UL,
++    // A fresh CoW destination has never supplied a mapping of this page.
++    Page_unmapped = 0x08UL,
+   };
+ 
+   class Page
+--- a/dataspace_noncont.cc
++++ b/dataspace_noncont.cc
+@@ -23,7 +23,8 @@
+ void
+ Moe::Dataspace_noncont::unmap_page(Page const &p, bool ro) const noexcept
+ {
+-  if (p.valid())
++  // Unmapping the physical page would revoke mappings of all its peers.
++  if (p.valid() && !(p.flags() & Page_unmapped))
+     l4_task_unmap(L4_BASE_TASK_CAP,
+                   l4_fpage(reinterpret_cast<unsigned long>(*p), page_shift(),
+                   ro ? L4_FPAGE_W : L4_FPAGE_RWX), L4_FP_OTHER_SPACES);
+@@ -92,6 +93,9 @@
+                           reinterpret_cast<l4_addr_t>(*p) + page_size());
+     }
+ 
++  // Conservatively mark the page before its address escapes.
++  if (p.flags() & Page_unmapped)
++    p.set(*p, p.flags() & ~Page_unmapped);
+   return Address(l4_addr_t(*p), page_shift(), flags, offset & (page_size()-1));
+ }
+ 
+--- a/dataspace_util.cc
++++ b/dataspace_util.cc
+@@ -68,7 +68,8 @@
+       void *src_p = reinterpret_cast<void*>(
+                       trunc_page(dst_pg_sz, src_a.adr<unsigned long>()));
+       Moe::Pages::share(src_p);
+-      dst_p.set(src_p, Dataspace_noncont::Page_cow);
++      dst_p.set(src_p, Dataspace_noncont::Page_cow
++                       | Dataspace_noncont::Page_unmapped);
+ 
+       src_offs += dst_pg_sz;
+       dst_offs += dst_pg_sz;
+@@ -101,7 +102,8 @@
+               src_p.set(*src_p, src_p.flags() | Dataspace_noncont::Page_cow);
+             }
+ 
+-          dst_p->set(*src_p, src_p.flags() | Dataspace_noncont::Page_cow);
++          dst_p->set(*src_p, src_p.flags() | Dataspace_noncont::Page_cow
++                             | Dataspace_noncont::Page_unmapped);
+         }
+ 
+       src_offs += dst_pg_sz;

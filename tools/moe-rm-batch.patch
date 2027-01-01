@@ -1,0 +1,65 @@
+--- a/region.h
++++ b/region.h
+@@ -18,6 +18,7 @@
+ #include "dataspace.h"
+ #include "quota.h"
+ #include "debug.h"
++#include "rm_batch.h"
+ 
+ class Region_map;
+ class Region_handler;
+@@ -97,7 +98,7 @@
+ };
+ 
+ using Region_map_interface =
+-  L4::Kobject_2t<void, L4Re::Rm, L4::Exception>;
++  L4::Kobject_3t<void, L4Re::Rm, L4::Exception, Capcomp::Rm_batch>;
+ 
+ class Region_map
+ : public L4Re::Util::Region_map<Region_handler, Moe::Quota_allocator>,
+@@ -115,6 +116,9 @@
+                               L4Re::Rm::Region_flags flags, Dataspace *ds);
+ 
+   Region_map();
++  l4_ret_t op_attach_many(Capcomp::Rm_batch::Rights rights,
++                          Capcomp::Rm_batch::Request const &request,
++                          L4::Ipc::Snd_fpage memory);
+   virtual ~Region_map() {}
+ 
+   l4_ret_t op_io_page_fault(L4::Io_pager::Rights,
+--- a/region.cc
++++ b/region.cc
+@@ -216,3 +216,33 @@
+                               pc, l4_utcb_exc_pfa(&regs));
+   return -L4_ENOREPLY;
+ }
++
++l4_ret_t
++Region_map::op_attach_many(Capcomp::Rm_batch::Rights rights,
++                           Capcomp::Rm_batch::Request const &request,
++                           L4::Ipc::Snd_fpage memory)
++{
++  using F = L4Re::Rm::F;
++  if (!request.count || request.count > sizeof(request.regions) / sizeof(request.regions[0]))
++    return -L4_EINVAL;
++
++  // Keep the normal attachment checks. A failed restore discards the entire RM.
++  for (unsigned i = 0; i < request.count; ++i)
++    {
++      auto const &r = request.regions[i];
++      if (!r.rights || (r.rights & ~l4_umword_t(F::RWX))
++          || ((r.rights & F::W) && (r.rights & F::X))
++          || !r.size || r.offset + r.size < r.offset
++          || ((r.address | r.size | r.offset) & (L4_PAGESIZE - 1)))
++        return -L4_EINVAL;
++      auto addr = r.address;
++      auto flags = L4Re::Rm::Flags(r.rights) | F::In_area | F::No_eager_map;
++      auto err = op_attach(rights.rights, addr, r.size, flags, memory,
++                           r.offset, L4_PAGESHIFT, request.slot, {}, 0);
++      if (err < 0)
++        return err;
++      if (addr != r.address)
++        return -L4_EADDRNOTAVAIL;
++    }
++  return 0;
++}

@@ -12,12 +12,11 @@ long configure_child(Task_setup &setup, Spawn_reply const &reply)
     if (!reply.count || reply.count > std::size(reply.caps)) return -EIO;
     for (unsigned i = 0; i < reply.count; ++i) {
         auto const &cap = reply.caps[i];
-        if (!cap.name[0] || cap.name[sizeof(cap.name) - 1] ||
-            cap.slot != Spawn_reply::slot_for(cap.name, i))
-            return -EIO;
+        if (!cap.name[0] || cap.name[sizeof(cap.name) - 1]) return -EIO;
+        auto slot = Spawn_reply::slot_for(cap.name, i);
         for (auto const &other : setup.installed)
-            if (other.cap == cap.slot || !std::strcmp(other.name, cap.name)) return -EIO;
-        setup.installed.emplace_back(cap.name, cap.slot);
+            if (other.cap == slot || !std::strcmp(other.name, cap.name)) return -EIO;
+        setup.installed.emplace_back(cap.name, slot);
     }
     auto &settings = setup.settings[android_setup().index];
     settings = (settings & Log_mode_mask) | (uint64_t(reply.uid) << Uid_shift);

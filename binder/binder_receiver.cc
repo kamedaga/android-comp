@@ -11,8 +11,15 @@ namespace Capcomp::Binder {
 struct Receiver {
     pthread_t thread{};
     L4::Cap<L4::Thread> cap;
+    std::mutex binding;
     std::weak_ptr<Binder_device> current;
     bool stopping = false;
+
+    std::shared_ptr<Binder_device> pin()
+    {
+        std::lock_guard lock(binding);
+        return current.lock();
+    }
 };
 static Receiver receivers[2];
 
@@ -244,6 +251,20 @@ static bool receive_message(Process_state &process, Fd_table &table, Binder_devi
         out.wake = true;
         return true;
     }
+    if (proto == Failed_reply_protocol) {
+        if (l4_msgtag_items(message.tag) || l4_msgtag_words(message.tag) != 1)
+            return false;
+        for (auto &[tid, state] : device.threads) {
+            if (state.calls.empty()) continue;
+            auto &call = state.calls.back();
+            if (call.label != label || call.result || (call.fast && message.words[0] != call.seq))
+                continue;
+            call.result = Br_failed;
+            out.reply_tid = tid;
+            return true;
+        }
+        return false;
+    }
     if (proto == Fast_reply_protocol || proto == Fast_dead_protocol) {
         for (auto &entry : device.threads) {
             auto &state = entry.second;
@@ -414,6 +435,7 @@ static bool receive_frame(Process_state &process, Fd_table &files, Binder_device
 static void *receive_loop(void *arg)
 {
     auto &receiver = *static_cast<Receiver *>(arg);
+    lock_state(State_domain::Idle);
     // fdを閉じてもIPC待機がdeviceの寿命を延ばさないよう、受信枠だけを独立して保持する。
     Binder_objects windows;
     auto timeout = L4_IPC_NEVER;
@@ -427,78 +449,82 @@ static void *receive_loop(void *arg)
         Message message;
         message.tag = l4_ipc_wait(l4_utcb(), &message.label, timeout);
         message.capture();
-        lock_state(State_domain::Files);
-        if (receiver.stopping && message.label == 0) {
-            unlock_state();
+        if (message.label == 0 && __atomic_load_n(&receiver.stopping, __ATOMIC_ACQUIRE))
             return nullptr;
-        }
-        auto device = receiver.current.lock();
-        // 送信元が分割途中で終了した場合も、次の取引を待たずに受領済みのcapを返す。
-        if (device && !device->batches.empty()) {
-            timespec now{};
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            auto &pending = device->batches;
-            while (!pending.empty() && pending.front().expires <= now.tv_sec)
-                pending.erase(pending.begin());
-        }
-        if (l4_msgtag_has_error(message.tag)) {
+        auto device = receiver.pin();
+        if (!device) {
             windows.release_received(message.tag, message.words.data());
-        } else if (message.label == Binder_delete_label && device && device->objects.deletion_irq.is_valid()) {
-            check_deletions(*device);
-            device->objects.deletion_irq->unmask();
+            if (!l4_msgtag_has_error(message.tag))
+                l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(-L4_EACCESS, 0, 0, 0),
+                             l4_timeout(L4_IPC_TIMEOUT_0, L4_IPC_TIMEOUT_NEVER));
+            timeout = L4_IPC_NEVER;
         } else {
-            bool ok = false;
-            Reply_out out;
-            if (device) {
-                auto process = device->process.lock();
-                auto files = device->files.lock();
-                if (process && files && !process->exited) {
-                    windows.slots.swap(device->objects.slots);
-                    ok = receive_frame(*process, *files, *device, message, out);
-                    windows.slots.swap(device->objects.slots);
+            Device_scope owner(device->mutex);
+            // 送信元が分割途中で終了した場合も、次の取引を待たずに受領済みのcapを返す。
+            if (!device->batches.empty()) {
+                timespec now{};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                auto &pending = device->batches;
+                while (!pending.empty() && pending.front().expires <= now.tv_sec)
+                    pending.erase(pending.begin());
+            }
+            if (l4_msgtag_has_error(message.tag)) {
+                windows.release_received(message.tag, message.words.data());
+            } else if (message.label == Binder_delete_label && device->objects.deletion_irq.is_valid()) {
+                check_deletions(*device);
+                device->objects.deletion_irq->unmask();
+            } else {
+                bool ok = false;
+                Reply_out out;
+                {
+                    auto process = device->process.lock();
+                    auto files = device->files.lock();
+                    if (process && files && !process->exited) {
+                        windows.slots.swap(device->objects.slots);
+                        ok = receive_frame(*process, *files, *device, message, out);
+                        windows.slots.swap(device->objects.slots);
+                    }
+                }
+                windows.release_received(message.tag, message.words.data());
+                if (ok && out.count)
+                    std::memcpy(l4_utcb_mr()->mr, out.words, out.count * sizeof(l4_umword_t));
+                l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), ok ? out.tag : l4_msgtag(-L4_EACCESS, 0, 0, 0),
+                             l4_timeout(L4_IPC_TIMEOUT_0, L4_IPC_TIMEOUT_NEVER));
+                // 同期返信は対応する呼出元だけが消費できる。デバイス全体の通知や
+                // epollの可読通知は、通常要求と同じく取りこぼさない。
+                if (out.wake && ok && out.reply_tid && device->notices.empty()) {
+                    device->readiness.notify(Ready_read);
+                    device->work.notify_thread(out.reply_tid);
+                } else if (out.wake) {
+                    bool need_all = !device->notices.empty();
+                    if (!need_all) {
+                        for (auto const &req : device->queue)
+                            if (req.destination) {
+                                need_all = true;
+                                break;
+                            }
+                    }
+                    if (!need_all) {
+                        for (auto const &entry : device->threads)
+                            if (entry.second.awaiting() && entry.second.calls.back().result) {
+                                need_all = true;
+                                break;
+                            }
+                    }
+                    if (need_all)
+                        device->wake();
+                    else if (!device->queue.empty() || rings_have_ready(*device, false))
+                        device->wake_if_waiters();
                 }
             }
-            windows.release_received(message.tag, message.words.data());
-            if (ok && out.count)
-                std::memcpy(l4_utcb_mr()->mr, out.words, out.count * sizeof(l4_umword_t));
-            l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), ok ? out.tag : l4_msgtag(-L4_EACCESS, 0, 0, 0),
-                         l4_timeout(L4_IPC_TIMEOUT_0, L4_IPC_TIMEOUT_NEVER));
-            // 同期返信は対応する呼出元だけが消費できる。デバイス全体の通知や
-            // epollの可読通知は、通常要求と同じく取りこぼさない。
-            if (device && out.wake && ok && out.reply_tid && device->notices.empty()) {
-                device->readiness.notify(Ready_read);
-                device->work.notify_thread(out.reply_tid);
-            } else if (device && out.wake) {
-                bool need_all = !device->notices.empty();
-                if (!need_all) {
-                    for (auto const &req : device->queue)
-                        if (req.destination) {
-                            need_all = true;
-                            break;
-                        }
-                }
-                if (!need_all) {
-                    for (auto const &entry : device->threads)
-                        if (entry.second.awaiting() && entry.second.calls.back().result) {
-                            need_all = true;
-                            break;
-                        }
-                }
-                if (need_all)
-                    device->wake();
-                else if (!device->queue.empty() || rings_have_ready(*device, false))
-                    device->wake_if_waiters();
+            timeout = L4_IPC_NEVER;
+            if (!device->batches.empty()) {
+                timespec now{};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                auto us = (device->batches.front().expires - now.tv_sec) * 1000000L - now.tv_nsec / 1000;
+                timeout = l4_timeout(L4_IPC_TIMEOUT_NEVER, l4_timeout_from_us(std::max(1L, us)));
             }
         }
-        timeout = L4_IPC_NEVER;
-        if (device && !device->batches.empty()) {
-            timespec now{};
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            auto us = (device->batches.front().expires - now.tv_sec) * 1000000L - now.tv_nsec / 1000;
-            timeout = l4_timeout(L4_IPC_TIMEOUT_NEVER, l4_timeout_from_us(std::max(1L, us)));
-        }
-        device.reset();
-        unlock_state();
     }
 }
 
@@ -508,7 +534,7 @@ long start_receiver(std::shared_ptr<Binder_device> const &device)
     if (device->hardware && !context_client(true).is_valid() && !context_server(true).is_valid())
         return 0;
     auto &receiver = receivers[device->hardware];
-    if (!receiver.current.expired())
+    if (receiver.pin())
         return -EBUSY;
     if (!receiver.cap.is_valid()) {
         long error = create_native_thread(&receiver.thread, receive_loop, &receiver);
@@ -519,6 +545,7 @@ long start_receiver(std::shared_ptr<Binder_device> const &device)
     device->objects.receiver = receiver.cap;
     if (launcher().is_valid() && bind_credentials(*device) < 0)
         return -EACCES;
+    std::lock_guard lock(receiver.binding);
     receiver.current = device;
     return 0;
 }
@@ -536,7 +563,7 @@ bool binder_available()
 void binder_thread_exit(uint32_t tid)
 {
     for (auto &receiver : receivers)
-        if (auto device = receiver.current.lock()) {
+        if (auto device = receiver.pin()) {
             auto it = device->threads.find(tid);
             if (it != device->threads.end()) {
                 abort_thread_requests(*device, it->second);
@@ -549,9 +576,7 @@ void finish_binder_receiver()
 {
     for (auto &receiver : receivers) {
         if (!receiver.cap.is_valid()) continue;
-        lock_state();
-        receiver.stopping = true;
-        unlock_state();
+        __atomic_store_n(&receiver.stopping, true, __ATOMIC_RELEASE);
         l4_ipc_send(receiver.cap.cap(), l4_utcb(), l4_msgtag(0, 0, 0, 0), L4_IPC_NEVER);
         pthread_join(receiver.thread, nullptr);
     }

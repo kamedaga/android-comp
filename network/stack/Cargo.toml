@@ -1,0 +1,20 @@
+[package]
+name = "android-netstack"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+integration = []
+
+[dependencies]
+netstack3 = { path = "netstack3", version = "=0.1.0" }
+getrandom = "0.3"
+libc = "0.2"
+
+[profile.release]
+panic = "abort"
+overflow-checks = true

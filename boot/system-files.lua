@@ -51,7 +51,7 @@ return function(service, child)
   end
   if service.hw then
     binaries.hw = read_only_namespace({[service.target] = rom_file(service.target)})
-  elseif not service.hal and not service.vendor then
+  elseif not service.hal and not service.vendor and service.name ~= "artd" then
     binaries[service.target] = rom_file(service.target)
   end
   if service.name == "audio" or service.name == "audiohal" then
@@ -75,8 +75,8 @@ return function(service, child)
     end
     system.apex = read_only_namespace(packages)
   end
-  if service.zygote then
-    if not child then files["data.dirs"] = rom_file("zygote.dirs") end
+  if service.zygote or service.name == "artd" then
+    if service.zygote and not child then files["data.dirs"] = rom_file("zygote.dirs") end
     local etc = {["task_profiles.json"] = rom_file("task_profiles.json"), ["cgroups.json"] = rom_file("cgroups.json"),
                  ["public.libraries.txt"] = rom_file("public.libraries.txt")}
     etc["preloaded-classes"] = rom_file("preloaded-classes")
@@ -178,9 +178,16 @@ return function(service, child)
   local function etc(name, files)
     return read_only_namespace({etc = read_only_namespace({[name] = read_only_namespace(files)})})
   end
-  if service.zygote then
+  if service.zygote or service.name == "artd" then
     -- ARTはJARを開く前にAPEXとキャッシュの親ディレクトリを検査する。
-    apex["com.android.art"] = read_only_namespace({javalib = read_only_namespace({}), lib64 = read_only_namespace({})})
+    local art = {javalib = read_only_namespace({}), lib64 = read_only_namespace({})}
+    if service.name == "artd" then
+      files.mnt = read_only_namespace({expand = read_only_namespace({})})
+      local tools = {}
+      for _, name in ipairs({"artd", "art_exec", "dex2oat64", "profman"}) do tools[name] = rom_file(name) end
+      art.bin = read_only_namespace(tools)
+    end
+    apex["com.android.art"] = read_only_namespace(art)
     local data = {["dalvik-cache"] = read_only_namespace({x86_64 = read_only_namespace({})})}
     -- V8 は W+X の CodeRange を要求するため、書込みと実行を分ける環境ではインタプリタを使う。
     if child and not service.writer then

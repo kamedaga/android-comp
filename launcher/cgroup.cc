@@ -163,12 +163,29 @@ l4_ret_t Principal::op_hook(Launcher::Rights, unsigned command, Capcomp::Group_p
     if (request.text[sizeof(request.text) - 1])
         return -EINVAL;
     std::string path(request.text);
-    if (command == 0) {
+    if (command == Capcomp::Lookup_group || command == Capcomp::Release_group) {
+        auto it = socket_groups.find(id);
+        if (it == socket_groups.end()) return -ENOENT;
+        if (command == Capcomp::Release_group) {
+            socket_groups.erase(it);
+            return 0;
+        }
+        path = it->second;
+        command = 0;
+    } else if (command == 0 || command == Capcomp::Hold_group) {
         // 通信先は自分に対して発行されたgateの送信元についてだけ所属を照会できる。
         auto peer = principals.find(id);
         if (peer == principals.end() || !peer->second->outgoing.count(owner))
             return -EPERM;
         path = peer->second->group;
+        if (command == Capcomp::Hold_group) {
+            if (identity.uid != 1051 || std::strcmp(identity.context, "u:r:netd:s0"))
+                return -EPERM;
+            if (!next_group_ref) return -EOVERFLOW;
+            result = next_group_ref++;
+            socket_groups.emplace(result, path);
+            return 0;
+        }
     } else {
         if (!manages_groups)
             return -EPERM;

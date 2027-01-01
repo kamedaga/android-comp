@@ -15,6 +15,7 @@ module system.lua
 module services.lua
 module system-files.lua
 module scheduler-proxy
+module capcomp-memory
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module[nostrip] android-comp.so
@@ -66,6 +67,14 @@ module[nostrip] windowsZones.res
 module[nostrip] zoneinfo64.res
 
 group android_framework
+module[nostrip,no-shlib-scan] artd
+module[nostrip] sm-artd
+module[nostrip] art-build.prop
+module[no-shlib-scan,nostrip] cmd
+module[nostrip] sm-shell
+module[no-shlib-scan,nostrip] art_exec
+module[no-shlib-scan,nostrip] dex2oat64
+module[no-shlib-scan,nostrip] profman
 module[nostrip,no-shlib-scan] app_process64
 module[nostrip] framework.tar
 module[nostrip] framework.classpath
@@ -107,6 +116,8 @@ module[no-shlib-scan,nostrip] surfaceflinger
 module[no-shlib-scan,nostrip] android.hardware.graphics.composer3-service.ranchu
 module io
 module gpu.io
+module rtc
+module f2fs-storage
 module android-gpu
 module[nostrip] sm-gralloc
 module[no-shlib-scan,nostrip] gralloc

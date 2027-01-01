@@ -1,0 +1,40 @@
+modaddr 0x01100000
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+
+group storage
+module l4re
+module ned
+module io
+module storage.cfg
+module storage.io
+
+entry f2fs_storage
+roottask moe rom/storage.cfg
+module-group storage
+module f2fs-storage
+
+entry f2fs_storage_test
+roottask moe rom/storage.cfg test
+module-group storage
+module f2fs-storage-test
+
+entry f2fs_storage_vfs
+roottask moe rom/storage.cfg vfs
+module-group storage
+module f2fs-storage
+module launcher.lua
+module files.lua
+module policy.lua
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module[nostrip] android-comp.so
+module storage-linux
+module[nostrip] binder-comp.so
+module android-linux
+module android-test-launcher
+module cases.lua
+module access.rules
+module build.prop
+module data.dirs
+module app.dirs

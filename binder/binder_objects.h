@@ -16,7 +16,9 @@ constexpr uint64_t Binder_delete_label = 0x4244454c00000000ULL;
 struct Binder_node {
     struct Gate {
         L4Re::Util::Unique_del_cap<L4::Ipc_gate> cap;
-        bool published = false;
+        bool pinned = false;
+        bool pin();
+        bool referenced();
     };
     uint64_t label, pointer, cookie;
     Gate strong, weak;

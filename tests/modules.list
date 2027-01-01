@@ -3,7 +3,7 @@ default-kernel fiasco -serial_esc -noscreen
 default-bootstrap bootstrap
 
 entry capcomp_binder
-roottask moe rom/binder.cfg
+roottask moe-android rom/binder.cfg
 module l4re
 module ned
 module binder.cfg
@@ -17,7 +17,7 @@ module[nostrip] binder-comp.so
 module binder-linux
 
 entry capcomp_android
-roottask moe rom/android.cfg
+roottask moe-android rom/android.cfg
 module l4re
 module ned
 module android.cfg
@@ -37,10 +37,11 @@ module data.dirs
 module app.dirs
 
 entry capcomp_launcher
-roottask moe rom/launcher.cfg
+roottask moe-android rom/launcher.cfg
 module l4re
 module ned
 module launcher.cfg
+module capcomp-memory
 module android-launcher
 module spawn.lua
 module launcher.lua

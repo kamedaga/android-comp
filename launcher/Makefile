@@ -8,7 +8,7 @@ NED = $(L4DIR)/pkg/l4re-core/ned/server/src
 CXXFLAGS += -iquote $(NED) -std=c++17
 vpath %.cc $(NED)
 vpath %.lua $(NED)
-SRC_CC = credentials.cc spawn.cc cgroup.cc lua_bindings.cc \
+SRC_CC = commit.cc credentials.cc spawn.cc cgroup.cc lua_bindings.cc \
          remote_mem.cc app_model.cc app_task.cc main.cc \
          lua.cc lua_env.cc lua_ns.cc lua_cap.cc lua_exec.cc lua_factory.cc \
          lua_info.cc server.cc lua_platform_control.cc lua_debug_obj.cc \

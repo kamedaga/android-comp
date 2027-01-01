@@ -39,6 +39,8 @@ L4::Cap<L4Re::Namespace> socket_directory(std::string const &path)
 {
     if (webview_socket(path))
         return L4Re::Env::env()->get_cap<L4Re::Namespace>("webview_sockets");
+    if (path == "/dev/socket/fwmarkd" || path == "/dev/socket/dnsproxyd")
+        return L4Re::Env::env()->get_cap<L4Re::Namespace>("net_sockets");
     if (path == "/dev/socket/lmkd")
         return L4Re::Env::env()->get_cap<L4Re::Namespace>("lmkd_sockets");
     return L4::Cap<L4Re::Namespace>();

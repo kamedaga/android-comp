@@ -14,4 +14,4 @@ for name in binder android; do
     modules+=("$module")
 done
 L4RE_LAB_DIR="$lab" bash "$cap/tools/build.sh" "${modules[@]}"
-cp "$cap/build/"{linux-comp.so,capcomp-runtime,scheduler-proxy} build/
+cp "$cap/build/"{linux-comp.so,capcomp-runtime,scheduler-proxy,capcomp-memory} build/

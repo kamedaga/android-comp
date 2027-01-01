@@ -1,12 +1,14 @@
 #include "binder_device.h"
 #include <l4/re/env>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 
 namespace Capcomp {
 namespace {
 constexpr uint64_t Node_base = 0x424e4f4400000000ULL;
-uint64_t next_node = Node_base;
+// 各デバイスのロックは独立しているが、ゲートのラベルはタスク全体で一意にする。
+std::atomic<uint64_t> next_node{Node_base};
 // 複数アプリのウィンドウとサービスを同時に保持する。表は使用した分だけ伸ばす。
 constexpr size_t Max_handles = 4096;
 
@@ -25,21 +27,18 @@ bool same_gate(L4::Cap<L4::Ipc_gate> first, L4::Cap<L4::Ipc_gate> second)
 
 long create_gate(Binder_node::Gate &gate, L4::Cap<L4::Thread> receiver, uint64_t label)
 {
-    if (cap_alive(gate.cap.get()))
+    if (gate.pin())
         return 0;
     gate.cap = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
-    gate.published = false;
     if (!gate.cap.is_valid())
         return -ENOMEM;
     auto factory = L4Re::Env::env()->factory();
-    long result = l4_error(factory->create_gate(gate.cap.get(), receiver, label));
-    if (result >= 0)
-        // 所有側のgate参照をカウントから除外し、最後の受領側capの解放をkernelに検出させる。
-        result = l4_error(gate.cap->dec_refcnt(1));
-    if (result < 0) {
+    if (l4_error(factory->create_gate(gate.cap.get(), receiver, label)) < 0) {
         gate.cap.reset();
         return -ENOMEM;
     }
+    // 新規 gate は作成時の参照を最初の転送完了まで保持する。
+    gate.pinned = true;
     return 0;
 }
 
@@ -71,28 +70,40 @@ void append_event(std::vector<unsigned char> &returned, uint32_t command, Binder
     append(node.cookie);
 }
 
-bool gate_referenced(Binder_node::Gate &gate)
-{
-    if (!cap_alive(gate.cap.get())) {
-        gate.cap.reset();
-        gate.published = false;
-        return false;
-    }
-    if (!gate.published) {
-        // 転送に失敗した未公開gateも、所有側の参照数を除いた実測値から回収できる。
-        if (l4_error(gate.cap->dec_refcnt(0)) < 0 || l4_mword_t(l4_utcb_mr()->mr[0]) <= 0) {
-            gate.cap.reset();
-            return false;
-        }
-        gate.published = true;
-    }
-    return true;
-}
-
 L4Re::Util::Unique_cap<L4::Ipc_gate> take_gate(Binder_objects &objects, size_t index)
 {
     return L4Re::Util::Unique_cap<L4::Ipc_gate>(L4::Cap<L4::Ipc_gate>(objects.slots[index].release().cap()));
 }
+}
+
+// 通常は所有側の参照を除外し、最後の受領側 cap の解放を削除 IRQ で検出する。
+// 再転送中にその cap が消えても gate が失効しないように、送信前に所有側の
+// 参照を戻す。同じ gate の並行送信は publishing が 0 になるまで 1 参照を共有する。
+bool Binder_node::Gate::pin()
+{
+    if (pinned)
+        return true;
+    if (!cap.is_valid())
+        return false;
+    if (l4_error(cap->dec_refcnt(-1)) < 0 || l4_mword_t(l4_utcb_mr()->mr[0]) <= 1) {
+        cap.reset();
+        return false;
+    }
+    pinned = true;
+    return true;
+}
+
+bool Binder_node::Gate::referenced()
+{
+    bool live;
+    if (pinned) {
+        pinned = false;
+        live = l4_error(cap->dec_refcnt(1)) >= 0 && l4_mword_t(l4_utcb_mr()->mr[0]) > 0;
+    } else
+        live = cap_alive(cap.get());
+    if (!live)
+        cap.reset();
+    return live;
 }
 
 void Binder_ref::collect()
@@ -171,10 +182,14 @@ long Binder_objects::export_object(Binder_flat_object &object, std::vector<L4::C
             return node.pointer == object.pointer;
         });
         if (found == nodes.end()) {
-            if (nodes.size() >= Max_handles || next_node > UINT64_MAX - 8)
+            if (nodes.size() >= Max_handles)
                 return -ENOSPC;
-            nodes.push_back({next_node, object.pointer, object.cookie, {}, {}});
-            next_node += 8;
+            auto label = next_node.load(std::memory_order_relaxed);
+            do {
+                if (label > UINT64_MAX - 8)
+                    return -ENOSPC;
+            } while (!next_node.compare_exchange_weak(label, label + 8, std::memory_order_relaxed));
+            nodes.push_back({label, object.pointer, object.cookie, {}, {}});
             found = nodes.end() - 1;
             found->flags = object.flags;
         } else if (found->cookie != object.cookie)
@@ -372,14 +387,14 @@ void Binder_device::refresh(Binder::Events &returned)
     release_pending = false;
     auto &nodes = objects.nodes;
     for (auto &node : nodes) {
-        bool strong = gate_referenced(node.strong) || node.buffer_strong;
+        bool strong = node.strong.referenced() || node.buffer_strong;
         // 送信直後に最後のhandleを閉じても、受理済みのonewayの宛先は
         // BC_FREE_BUFFERまで生かす。通常はgateの参照があるので走査しない。
         if (!strong && node.strong_announced && pending_oneway(node.label)) {
             strong = true;
             release_pending = true;
         }
-        bool weak = gate_referenced(node.weak) || node.buffer_weak || strong;
+        bool weak = node.weak.referenced() || node.buffer_weak || strong;
         if (weak)
             node.announce(strong, returned);
         if (!strong && node.strong_announced && !node.strong_pending) {

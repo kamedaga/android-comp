@@ -8,6 +8,7 @@
 #include <l4/re/util/unique_cap>
 #include <cerrno>
 #include <cstring>
+#include <map>
 
 namespace Gpu_driver {
 using namespace Gpu_ipc;
@@ -19,11 +20,15 @@ enum : unsigned { Render = 4, Scanout_only = 8, Allocate_only = 12, Open = 16, D
 constexpr unsigned Max_clients = 24;
 static_assert(Client_base + Max_clients * 4 < Shared_begin * 4);
 
+struct Dma_pool {
+  L4Re::Util::Unique_cap<L4Re::Dataspace> memory;
+  uint64_t dma = 0;
+};
+
 struct Session {
   L4Re::Util::Unique_del_cap<L4::Ipc_gate> gate;
-  L4Re::Util::Unique_cap<L4Re::Dataspace> pool;
+  Dma_pool pools[Pool_count];
   void *data = nullptr;
-  uint64_t dma = 0;
   bool imported[Shared_slots]{};
 };
 
@@ -41,8 +46,8 @@ void Gpu::serve()
                  L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW, L4::Ipc::make_cap_rw(ds)));
   // 0番は従来の描画Task専用。他のTaskは最初のopenで個別に割り当てる。
   static Session clients[Max_clients + 1];
-  static Buffer buffers[(Max_clients + 1) * Slots]{};
-  clients[0].dma = device.map_dma(ds, Buffer_bytes);
+  static std::map<unsigned, Buffer> buffers;
+  clients[0].pools[0].dma = device.map_dma(ds, Buffer_bytes);
   clients[0].data = reinterpret_cast<void *>(shared);
   send(Context{command(Context_create, 1), 4, 0, "Mesa"});
   auto thread = L4::Ipc::make_cap(env->main_thread(), L4_CAP_FPAGE_RS);
@@ -79,20 +84,49 @@ void Gpu::serve()
       execute(Reference{command(Context_detach, id / Slots + 1), id, 0});
     if (!execute(Reference{command(Unref), id, 0}))
       return false;
-    buffers[id] = {};
+    buffers.erase(id);
     return true;
+  };
+
+  auto acquire_pool = [&](Dma_pool &pool) -> long {
+    if (pool.memory.is_valid()) return 0;
+    auto memory = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+    if (!memory.is_valid() ||
+        env->mem_alloc()->alloc(Buffer_bytes, memory.get(), L4Re::Mem_alloc::Continuous) < 0 ||
+        !device.try_map_dma(memory.get(), Buffer_bytes, pool.dma))
+      return -ENOMEM;
+    pool.memory = std::move(memory);
+    return 0;
+  };
+
+  auto drop_pool = [&](Dma_pool &pool) {
+    if (!pool.memory.is_valid()) return true;
+    if (!device.unmap_dma(pool.dma, Buffer_bytes)) return false;
+    pool = Dma_pool{};
+    return true;
+  };
+
+  auto free_pool = [&](unsigned index, unsigned number) -> long {
+    if (!number || number >= Pool_count) return -EINVAL;
+    // close完了前の領域は、クライアントの要求だけでDMAから外さない。
+    unsigned first = resource_id(index, number * Pool_pages);
+    auto next = buffers.lower_bound(first);
+    if (next != buffers.end() && next->first < first + Pool_pages) return -EBUSY;
+    return drop_pool(clients[index].pools[number]) ? 0 : -EIO;
   };
 
   // Task終了時にはcloseが来ない。最後のgate参照が消えた枠だけを再利用する。
   auto retire = [&](unsigned i) {
     auto &client = clients[i];
     if (!client.data) return true;
-    for (unsigned h = 1; h < Shared_begin; ++h) {
-      unsigned id = resource_id(i, h);
-      if (buffers[id].bytes && !release(id)) return false;
+    auto it = buffers.lower_bound(i * Slots);
+    while (it != buffers.end() && it->first < i * Slots + Shared_begin) {
+      unsigned id = it++->first;
+      if (!release(id)) return false;
     }
     if (!execute(Empty{command(Context_destroy, i + 1)})) return false;
-    if (!device.unmap_dma(client.dma, Buffer_bytes)) return false;
+    for (auto &pool : client.pools)
+      if (!drop_pool(pool)) return false;
     env->rm()->detach(client.data, nullptr);
     client = Session{};
     printf("GPU closed render session %u\n", i);
@@ -106,26 +140,23 @@ void Gpu::serve()
         continue;
       if (!retire(i)) continue;
       auto channel = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
-      auto pool = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-      if (!channel.is_valid() || !pool.is_valid() ||
+      auto &pool = client.pools[0];
+      if (!channel.is_valid() ||
           l4_error(env->factory()->create_gate(channel.get(), env->main_thread(), Client_base + 4 * i)) < 0 ||
-          env->mem_alloc()->alloc(Buffer_bytes, pool.get(), L4Re::Mem_alloc::Continuous) < 0)
+          acquire_pool(pool) < 0)
         return -ENOMEM;
       l4_addr_t data = 0;
       if (env->rm()->attach(&data, Command_bytes, L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW,
-                            L4::Ipc::make_cap_rw(pool.get())) < 0)
-        return -ENOMEM;
-      if (!device.try_map_dma(pool.get(), Buffer_bytes, client.dma)) {
-        env->rm()->detach(reinterpret_cast<void *>(data), nullptr);
+                            L4::Ipc::make_cap_rw(pool.memory.get())) < 0) {
+        drop_pool(pool);
         return -ENOMEM;
       }
       if (!execute(Context{command(Context_create, i + 1), 4, 0, "Mesa"})) {
-        device.unmap_dma(client.dma, Buffer_bytes);
         env->rm()->detach(reinterpret_cast<void *>(data), nullptr);
+        drop_pool(pool);
         return -EIO;
       }
       client.data = reinterpret_cast<void *>(data);
-      client.pool = std::move(pool);
       client.gate = std::move(channel);
       printf("GPU opened render session %u\n", i);
       return i;
@@ -141,8 +172,10 @@ void Gpu::serve()
   static L4Re::Util::Unique_del_cap<L4::Ipc_gate> images[Shared_slots];
   auto allocate = [&](Request const &r) -> long {
     auto const &v = r.resource;
-    constexpr unsigned Rgba = 67, Bind = (1u << 18) | (1u << 3) | (1u << 1);
-    if (v.target != 2 || !v.width || !v.height || v.width > 4096 || v.height > 4096 || v.format != Rgba ||
+    constexpr unsigned Rgba = 67, Rgbx = 134;
+    constexpr unsigned Bind = (1u << 18) | (1u << 3) | (1u << 1);
+    if (v.target != 2 || !v.width || !v.height || v.width > 4096 || v.height > 4096 ||
+        (v.format != Rgba && v.format != Rgbx) ||
         v.depth != 1 || v.layers != 1 || v.last_level || v.samples || v.flags != 0 ||
         v.bind != Bind || r.size != v.width * v.height * 4 || r.size > Max_image_bytes)
       return -EINVAL;
@@ -152,7 +185,8 @@ void Gpu::serve()
       // 最後の fd や FB が閉じられた画像だけを回収する。走査中の画像は残す。
       if (displayed == i || (token.is_valid() && l4_error(env->task()->cap_valid(token.get())) != 0))
         continue;
-      if (unsigned bytes = buffers[i].bytes) {
+      if (auto it = buffers.find(i); it != buffers.end()) {
+        unsigned bytes = it->second.bytes;
         if (!release(i)) return -EIO;
         image_bytes -= bytes;
         token.reset();
@@ -165,7 +199,7 @@ void Gpu::serve()
     auto next = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
     if (!next.is_valid() || l4_error(env->factory()->create_gate(next.get(), env->main_thread(), id * 4)) < 0)
       return -ENOMEM;
-    if (!execute(Resource3d{command(Create_3d), id, 2, Rgba, Bind, v.width, v.height, 1, 1, 0, 0, 0, 0}))
+    if (!execute(Resource3d{command(Create_3d), id, 2, v.format, Bind, v.width, v.height, 1, 1, 0, 0, 0, 0}))
       return -EIO;
     // 画像のgateを提示したコンテキストだけにImport時に接続する。
     buffers[id] = {r.size, v.width, v.height};
@@ -205,27 +239,32 @@ void Gpu::serve()
     }
     if (!r.id || r.id >= Slots)
       return -EINVAL;
-    r.id = resource_id(index, r.id);
-    auto &bo = buffers[r.id];
+    unsigned handle = r.id;
+    r.id = resource_id(index, handle);
+    auto it = buffers.find(r.id);
     if (r.op == Op::Create) {
       auto const &v = r.resource;
       // DMAアドレスはクライアントから受け取らず、このセッションの枠内で計算する。
-      if (bo.bytes || r.offset < Command_bytes || r.offset >= Buffer_bytes ||
+      if (handle >= Shared_begin || it != buffers.end() || r.offset != pool_offset(handle))
+        return -EINVAL;
+      unsigned number = pool_index(handle);
+      auto &pool = client.pools[number];
+      if ((!number && r.offset < Command_bytes) || (number && !pool.memory.is_valid()) ||
           !r.size || r.size > Buffer_bytes - r.offset || !v.width || !v.height)
         return -EINVAL;
       if (!execute(Resource3d{command(Create_3d), r.id, v.target, v.format, v.bind,
                               v.width, v.height, v.depth, v.layers, v.last_level, v.samples, v.flags, 0}))
         return -EIO;
       if (!execute(Reference{command(Context_attach, ctx), r.id, 0}) ||
-          !execute(Attach{command(Attach_backing), r.id, 1, client.dma + r.offset, r.size, 0})) {
+          !execute(Attach{command(Attach_backing), r.id, 1, pool.dma + r.offset, r.size, 0})) {
         release(r.id);
         return -EIO;
       }
-      bo = {r.size, v.width, v.height};
+      buffers[r.id] = {r.size, v.width, v.height};
       return 0;
     }
-    if (!bo.bytes)
-      return -ENOENT;
+    if (it == buffers.end()) return -ENOENT;
+    auto const &bo = it->second;
     if (r.op == Op::Upload || r.op == Op::Download) {
       auto const &t = r.transfer;
       auto const &b = t.box;
@@ -304,11 +343,17 @@ void Gpu::serve()
           mr[1] = clients[result].gate.get().fpage(L4_CAP_FPAGE_R).raw;
           reply_items = 1;
         }
-      } else if (dynamic && render && op == Op::Buffers && !l4_msgtag_items(tag)) {
-        mr[0] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
-        mr[1] = client.pool.get().fpage(L4_CAP_FPAGE_RW).raw;
-        reply_items = 1;
-        result = 0;
+      } else if (dynamic && render && op == Op::Buffers && !l4_msgtag_items(tag) &&
+                 request.id < Pool_count) {
+        auto &pool = client.pools[request.id];
+        result = acquire_pool(pool);
+        if (!result) {
+          mr[0] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
+          mr[1] = pool.memory.get().fpage(L4_CAP_FPAGE_RW).raw;
+          reply_items = 1;
+        }
+      } else if (dynamic && render && op == Op::Release_pool && !l4_msgtag_items(tag)) {
+        result = free_pool(index, request.id);
       } else if (label == Allocate_only && op == Op::Allocate && !l4_msgtag_items(tag)) {
         result = allocate(request);
         if (result >= Shared_begin) {
@@ -320,7 +365,7 @@ void Gpu::serve()
         // 番号は申告値を使わず、カーネルが返した自Taskのgateラベルから復元する。
         L4::Ipc::Snd_fpage item(mr[Words], mr[Words+1]);
         auto id = item.data() >> 2;
-        if (item.id_received() && id >= Shared_begin && id < Slots && buffers[id].bytes) {
+        if (item.id_received() && id >= Shared_begin && id < Slots && buffers.count(id)) {
           if (op == Op::Import && request.size == buffers[id].bytes) {
             // 寸法も割当時の記録から返す。fdに画像のIDやレイアウトを埋め込まない。
             auto &attached = client.imported[id - Shared_begin];

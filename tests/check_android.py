@@ -9,10 +9,12 @@ try:
     require("[capcomp-suite] complete cases=5 failed=0" in output, "Android tasks failed")
     for role in ("parent", "child", "app"):
         require(f"!{role}-debug" not in output, f"Compact logging lost in {role}")
+    require("kmsg-debug" not in output, "Boot logging printed a kmsg debug record")
     require("boot-filtered" not in output, "Boot logging printed an unrelated tag")
     for role in ("writer", "reader", "app", "legacy", "boot"):
         require(f"[capcomp-result] case={role} status=0" in output, f"Missing task {role}")
-    for line in ("I/probe: legacy-options", "I/Zygote: boot-visible",
+    for line in ("<4>kmsg-warning", "<3>kmsg-error",
+                 "I/probe: legacy-options", "I/Zygote: boot-visible",
                  "F/probe: boot-fatal", "E/probe: boot-crash",
                  "I/probe: profile-groups-and-timer-slack",
                  "PASS: private tmpfs, user symlink and CE/DE mounts.",
@@ -20,6 +22,7 @@ try:
                  "PASS: Launcher reaped failed fork.",
                  "PASS: app thread shares identity without process creation.",
                  "PASS: Launcher credentials on Binder RPC.",
+                 "PASS: Binder RAM file delegation and failed reply recovery.",
                  "PASS: Launcher reaped app.",
                  "PASS: control sockets and read-only property.",
                  "PASS: abstract socket uses Linux transport.",

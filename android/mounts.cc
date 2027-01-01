@@ -1,4 +1,5 @@
 #include "android.h"
+#include "storage.h"
 #include "launch.h"
 #include "ram_files.h"
 #include "socket.h"
@@ -75,10 +76,11 @@ long expect_string(Address_space &space, uintptr_t address, char const (&expecte
 }
 }
 
-static void init_external_storage(Fs_context &fs, std::string const &package, unsigned uid)
+static void init_external_storage(Fs_context &fs, std::string const &package, unsigned uid,
+                                  unsigned gid, bool persistent)
 {
     // 外部ストレージをbindした子にだけ、ユーザー0のアプリ別領域を用意する。
-    // このRAM領域は子のマウント名前空間内に閉じ、他のTaskとは共有しない。
+    // 親の一覧は子ごとの RAM に残し、パッケージ単位でディスクに接続する。
     auto mount = std::find_if(fs.binds.begin(), fs.binds.end(), [](auto const &entry) {
         return entry.first == "storage" && external_storage_source(entry.second);
     });
@@ -94,12 +96,28 @@ static void init_external_storage(Fs_context &fs, std::string const &package, un
         ram.data.emplace(path, ram_make_directory(path, 0711));
     }
     for (auto const *dir : {"data", "media", "obb"}) {
-        auto path = volume + "/Android/" + dir + "/" + package;
+        auto suffix = std::string("/Android/") + dir + "/" + package;
+        auto path = volume + suffix;
+        if (persistent) {
+            auto disk = "data/media/0" + suffix;
+            long error = prepare_external(disk, uid, gid, !std::strcmp(dir, "data"));
+            if (error) {
+                std::printf("external directory %s: %ld\n", disk.c_str(), error);
+                continue;
+            }
+            // resolve_bind performs one substitution. Match these before
+            // the enclosing /storage and pass-through mounts.
+            fs.binds.insert(fs.binds.begin(), {
+                {"storage/emulated/0" + suffix, disk}, {path, disk}
+            });
+        }
         ram.data.emplace(path, ram_make_directory(path, 0700, uid));
     }
-    for (auto const *dir : {"/cache", "/files"}) {
-        auto path = volume + "/Android/data/" + package + dir;
-        ram.data.emplace(path, ram_make_directory(path, 0700, uid));
+    if (!persistent) {
+        for (auto const *dir : {"/cache", "/files"}) {
+            auto path = volume + "/Android/data/" + package + dir;
+            ram.data.emplace(path, ram_make_directory(path, 0700, uid));
+        }
     }
     if (source == "mnt/pass_through/0") {
         fs.binds.emplace_back("mnt/user/0/emulated", root);
@@ -109,12 +127,24 @@ static void init_external_storage(Fs_context &fs, std::string const &package, un
     ram.links.emplace("storage/self/primary", volume);
 }
 
-void init_app_dirs(Fs_context &fs, std::string const &package, unsigned uid)
+void init_app_dirs(Fs_context &fs, std::string const &package, unsigned uid, unsigned gid)
 {
     if (!fs.ram || package.empty() || package.front() == '.' || package.find('/') != package.npos) return;
     auto &ram = *fs.ram;
-    init_external_storage(fs, package, uid);
+    bool persistent = use_app_storage(package);
+    init_external_storage(fs, package, uid, gid, persistent);
     if (!ram.data.count("data/user_de")) return;
+    if (persistent) {
+        auto ce = "data/data/" + package;
+        auto de = "data/user_de/0/" + package;
+        auto &binds = fs.binds;
+        binds.erase(std::remove_if(binds.begin(), binds.end(), [&](auto const &bind) {
+            return bind.first == ce || bind.first == de;
+        }), binds.end());
+        if (!ram.data.count("data/user/0")) link_user_zero(ram);
+        binds.emplace_back(ce, "data/user/0/" + package);
+        return;
+    }
     for (auto const &entry : fs.binds)
         if (entry.first == "data/user_de/0/" + package) return;
     ram.data.emplace("data/user_de/0", ram_make_directory("data/user_de/0", 0711));
@@ -228,8 +258,17 @@ static long vold_mount(Thread_state &thread, Registers &r)
 
 long android_mount(Thread_state &thread, Registers &r)
 {
-    if (thread.process->identity.uid.effective) return -EPERM;
     auto uid = assigned_uid(*thread.process);
+    if ((r.rax == 88 || r.rax == 266) && storage_enabled()) {
+        std::string name;
+        bool at = r.rax == 266;
+        long error = path_at(thread, at ? int32_t(r.rsi) : AT_FDCWD, at ? r.rdx : r.rsi, name, false);
+        if (error < 0) return error;
+        // Zygote's private user-0 alias belongs to the mount namespace.
+        bool alias = uid && thread.filesystem->private_mounts && name == "data/user/0";
+        if (!alias && storage_path(name)) return storage_symlink(thread, r, name);
+    }
+    if (thread.process->identity.uid.effective) return -EPERM;
     if (r.rax == 272) {
         if (r.rdi != New_ns) return -EOPNOTSUPP;
         auto next = std::make_shared<Fs_context>(*thread.filesystem);
@@ -239,6 +278,11 @@ long android_mount(Thread_state &thread, Registers &r)
             if (result < 0) return result;
             next->ram = std::make_shared<Ram_files>(*next->ram);
             next->ram->shared.reset();
+            // Zygote replaces the system's user-0 bind with per-app mounts.
+            auto &binds = next->binds;
+            binds.erase(std::remove_if(binds.begin(), binds.end(), [](auto const &bind) {
+                return bind.first == "data/data" && bind.second == "data/user/0";
+            }), binds.end());
         }
         next->private_mounts = true;
         thread.filesystem = next;
@@ -273,6 +317,13 @@ long android_mount(Thread_state &thread, Registers &r)
     long result = path_at(thread, AT_FDCWD, r.rdi, source);
     if (!result) result = path_at(thread, AT_FDCWD, r.rsi, target);
     if (result < 0) return result;
+    // Zygote builds the mount points in its private tmpfs before setresuid.
+    // After specialization, storage_path routes the granted package to F2FS.
+    if (uid && storage_enabled() && profile_mirror(source) == target && !target.empty()) {
+        Linux_stat st{};
+        long error = storage_stat(target, st);
+        return error < 0 ? error : 0;
+    }
     if (!source.compare(0, 12, "data_mirror/"))
         return uid && fs.ram ? bind_app(fs, *uid, source, target) : -EPERM;
     if (!external_storage_source(source) || target != "storage")

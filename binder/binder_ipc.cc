@@ -8,7 +8,7 @@ namespace Capcomp::Binder {
 uint64_t allocate_label()
 {
     static uint64_t next = Wake_label;
-    return next += 4; // 下位2ビットはgateの権限表示用。
+    return __atomic_add_fetch(&next, 4, __ATOMIC_RELAXED); // 下位2ビットはgateの権限表示用。
 }
 
 // 返信・死亡監視用gateは相手側の最後の参照が消えると削除IRQが届く。
@@ -387,15 +387,23 @@ long reply_transaction(Thread_state &thread, Binder_device &device, Transaction 
             return 0;
         }
         // オブジェクト・FD・64KiB超の返信はfallback_gate経由で通常エンコードする。
-        Message outgoing;
-        long result = encode(thread, device, transaction, {}, outgoing, extra);
-        if (result < 0) {
-            device.refresh(state.events);
-            return result;
-        }
-        if (outgoing.fd_count() && !(request.data.flags & Accept_fds)) {
-            device.refresh(state.events);
-            return -EPERM;
+    }
+
+    Message outgoing;
+    long result = encode(thread, device, transaction, {}, outgoing, extra);
+    if (result < 0 || (outgoing.fd_count() && !(request.data.flags & Accept_fds))) {
+        // 返信できない場合も BC_REPLY は消費する。ioctl 自体を失敗させると
+        // libbinder が同じバッファの BC_FREE_BUFFER まで再送してしまう。
+        outgoing = Message{};
+        outgoing.tag = l4_msgtag(Failed_reply_protocol, 1, 0, 0);
+        outgoing.words[0] = request.fast_seq;
+    }
+    if (request.channel_id != UINT32_MAX) {
+        auto ch = find_server_channel_by_id(device, request.channel_id, request.channel_gen);
+        if (!ch) {
+            finish_request(thread, state);
+            append(state.events, Br_dead);
+            return 0;
         }
         auto fallback = ch->fallback_gate.get();
         finish_request(thread, state);
@@ -406,16 +414,6 @@ long reply_transaction(Thread_state &thread, Binder_device &device, Transaction 
         return 0;
     }
 
-    Message outgoing;
-    long result = encode(thread, device, transaction, {}, outgoing, extra);
-    if (result < 0) {
-        device.refresh(state.events);
-        return result;
-    }
-    if (outgoing.fd_count() && !(request.data.flags & Accept_fds)) {
-        device.refresh(state.events);
-        return -EPERM;
-    }
     result = try_reply(request, outgoing);
     if (result == -EAGAIN)
         result = send_transaction(device, request.reply.get(), outgoing, state);

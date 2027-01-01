@@ -59,7 +59,10 @@ def l4re(i):
            "-vga", "none", "-device", "virtio-gpu-gl-pci", "-display", "gtk,gl=on,show-cursor=on",
            "-device", "virtio-tablet-pci", "-device", "virtio-keyboard-pci",
            "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
-    with guest(cmd, dict(os.environ, GDK_BACKEND="x11"), work / f"full{i}.log", b"BENCH done"):
+    env = os.environ.copy()
+    if env.get("WAYLAND_DISPLAY"):
+        env.setdefault("GDK_BACKEND", "wayland")
+    with guest(cmd, env, work / f"full{i}.log", b"BENCH done"):
         pass
 
 

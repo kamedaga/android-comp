@@ -1,4 +1,5 @@
 #include "android.h"
+#include "storage.h"
 #include "cgroup.h"
 #include "task_profiles.h"
 #include "properties.h"
@@ -6,6 +7,7 @@
 #include <l4/re/env>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 namespace Capcomp {
 static bool own_attribute(Thread_state &thread, std::string const &name, char const *attr)
@@ -43,15 +45,31 @@ static long android_directory(Thread_state &thread, std::string const &name, uns
     return -ENOSYS;
 }
 
+long android_change(Thread_state &thread, Registers &r)
+{
+    std::string name;
+    long result = prepare_path_change(thread, r, name);
+    if (result < 0) return result;
+    if (storage_enabled()) {
+        result = storage_change(thread, r, name);
+        if (result != -ENOSYS) return result;
+    }
+    return network_change(thread, r, name);
+}
+
 long android_open(Thread_state &thread, Registers &r)
 {
     Registers args = r;
     std::string name;
-    long result = prepare_open(thread, args, name);
+    uint32_t bind = 0;
+    long result = prepare_open(thread, args, name, &bind);
     if (result < 0) return result;
+    if (storage_path(name)) return storage_open(thread, args, name);
     if (name == "system/etc/xtables.lock" && thread.filesystem->temporary &&
         L4Re::Env::env()->get_cap<void>("xtables").is_valid())
         name = "tmp/xtables.lock";
+    if (name == "dev/kmsg" && (args.rdx & O_ACCMODE) == O_WRONLY && android_log_mode == Log_mode::Boot)
+        return open_kmsg(thread, args.rdx);
     if (name == "dev/fuse") return open_volume(thread, args.rdx);
     result = android_directory(thread, name, args.rdx);
     if (result != -ENOSYS) return result;
@@ -66,11 +84,15 @@ long android_open(Thread_state &thread, Registers &r)
                 || (thread.filesystem->ram && own_attribute(thread, name, "fscreate")))))
         return open_selinux(thread, name, args.rdx);
 
-    if (name != "dev/__properties__" && name != "dev")
-        return open_path(thread, args, std::move(name));
+    if (name != "dev/__properties__" && name != "dev" && name != "/")
+        return open_path(thread, args, std::move(name), bind);
     long fd = open_path(thread, args, name);
     if (fd < 0) return fd;
     auto &file = *thread.files->get(fd)->object;
+    if (name == "/") {
+        if (storage_enabled()) file.directory_entries.emplace_back("data/");
+        return fd;
+    }
     if (name == "dev") {
         std::shared_ptr<File_object> properties;
         if (file.kind == File_object::Kind::Directory &&
@@ -94,13 +116,19 @@ long android_xattr(Thread_state &thread, Registers &r)
     Linux_stat stat{};
     auto label = network_metadata(thread, path, stat);
     if (!label) {
-        result = linux_syscall(thread, r);
+        bool disk = storage_path(path);
+        result = disk ? storage_xattr(thread, r, path) : linux_syscall(thread, r);
         // 明示的な xattr がなければ、配布版 plat_file_contexts の親ディレクトリの値を使う。
         auto ram = thread.filesystem->ram;
-        if (result != -ENODATA || !ram) return result;
-        auto it = ram->data.find(path);
-        if (it == ram->data.end() || it->second->kind != File_object::Kind::Directory)
-            return result;
+        if (result != -ENODATA) return result;
+        if (disk) {
+            if (storage_stat(path, stat) < 0 || !S_ISDIR(stat.mode)) return result;
+        } else {
+            if (!ram) return result;
+            auto it = ram->data.find(path);
+            if (it == ram->data.end() || it->second->kind != File_object::Kind::Directory)
+                return result;
+        }
         label = path == "data/user" || path == "data/user_de"
             ? "u:object_r:system_userdir_file:s0" : "u:object_r:system_data_file:s0";
     }
@@ -116,8 +144,13 @@ long android_xattr(Thread_state &thread, Registers &r)
     return size;
 }
 
-long android_stat(Thread_state &thread, std::string const &name, Linux_stat &stat)
+long android_stat(Thread_state &thread, std::string const &name, Linux_stat &stat, bool nofollow)
 {
+    if (storage_enabled() && !name.compare(0, 12, "data_mirror/")) {
+        auto profile = profile_mirror(name);
+        if (!profile.empty()) return storage_stat(profile, stat, nofollow);
+    }
+    if (storage_path(name)) return storage_stat(name, stat, nofollow);
     if (long status = profile_stat(name, stat)) return status;
     if (!external_storage_source(name))
         return network_stat(thread, name, stat);
@@ -138,6 +171,10 @@ long android_statfs(Thread_state &thread, Registers &r)
     long result = path_at(thread, AT_FDCWD, r.rdi, name);
     if (result < 0) return result;
     Linux_stat node{};
+    if (storage_path(name)) {
+        result = storage_stat(name, node);
+        return result < 0 ? result : storage_space(thread, r.rsi);
+    }
     long profile = profile_stat(name, node);
     if (profile < 0) return profile;
     if (cgroup_path(name)) {

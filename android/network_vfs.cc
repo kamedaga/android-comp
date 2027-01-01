@@ -1,8 +1,10 @@
 #include "android.h"
 #include "bpf.h"
 #include "cgroup.h"
+#include "../network/client.h"
 #include <l4/re/env>
 #include <cstring>
+#include <charconv>
 
 namespace Capcomp {
 char const *network_metadata(Thread_state &thread, std::string const &name, Linux_stat &stat)
@@ -56,11 +58,8 @@ long network_stat(Thread_state &thread, std::string const &name, Linux_stat &sta
     return 0;
 }
 
-long network_change(Thread_state &thread, Registers &r)
+long network_change(Thread_state &thread, Registers &r, std::string const &name)
 {
-    std::string name;
-    long result = prepare_path_change(thread, r, name);
-    if (result < 0) return result;
     if ((r.rax == 258 || r.rax == 83) && !name.compare(0, 11, "sys/fs/bpf/")) {
         auto ns = L4Re::Env::env()->get_cap<L4Re::Namespace>("bpffs");
         auto dir = L4Re::Util::make_unique_cap<void>();
@@ -77,6 +76,64 @@ long network_change(Thread_state &thread, Registers &r)
 }
 
 namespace {
+struct Network_control final : File_ops {
+    L4Re::Util::Unique_cap<Inet> peer;
+    std::string path;
+    explicit Network_control(std::string path) : path(std::move(path)) {}
+    long mode() const override { return 0100644; }
+
+    long request(bool set, int &value)
+    {
+        Inet_message in{}, out{};
+        if (path.size() > sizeof(in.data)) return -ENAMETOOLONG;
+        in.op = 17;
+        in.flags = set;
+        in.arg = value;
+        in.length = path.size();
+        memcpy(in.data, path.data(), path.size());
+        long result = peer->request(in, out);
+        value = int(out.arg);
+        return result;
+    }
+
+    long read(Thread_state &thread, Registers const &r) override
+    {
+        auto file = thread.files->share(r.rdi);
+        if (!file || (file->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
+        int value = 0;
+        long result = request(false, value);
+        if (result < 0) return result;
+        auto text = std::to_string(value) + "\n";
+        auto &pos = file->position();
+        if (pos >= text.size()) return 0;
+        auto n = std::min<size_t>(r.rdx, text.size() - pos);
+        if (!Guest_access(*thread.process->address_space).copy_out(r.rsi, text.data() + pos, n))
+            return -EFAULT;
+        pos += n;
+        return n;
+    }
+
+    long write(Thread_state &thread, Registers const &r) override
+    {
+        auto file = thread.files->share(r.rdi);
+        if (!file || (file->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+        if (!r.rdx) return 0;
+        char text[32];
+        if (r.rdx > sizeof(text)) return -EINVAL;
+        if (!Guest_access(*thread.process->address_space).copy_in(text, r.rsi, r.rdx))
+            return -EFAULT;
+        auto end = text + r.rdx;
+        while (end != text && (end[-1] == '\n' || !end[-1])) --end;
+        int value;
+        auto parsed = std::from_chars(text, end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return -EINVAL;
+        long result = request(true, value);
+        if (result < 0) return result;
+        file->position() += r.rdx;
+        return r.rdx;
+    }
+};
+
 struct Setting final : File_ops {
     char value;
     explicit Setting(char c) : value(c) {}
@@ -98,9 +155,45 @@ struct Setting final : File_ops {
 
 long network_open(Thread_state &thread, Registers const &r, std::string const &name)
 {
+    if (name == "sys/class/net" && L4Re::Env::env()->get_cap<void>("network").is_valid()) {
+        if (!(r.rdx & O_DIRECTORY)) return -EISDIR;
+        auto file = std::make_shared<File_description>();
+        file->object = std::make_shared<File_object>();
+        file->object->kind = File_object::Kind::Directory;
+        file->object->path = name;
+        {
+            State_release unlock;
+            L4Re::Util::Unique_cap<Inet> peer;
+            long error = connect_network(peer);
+            if (error < 0) return error;
+            for (unsigned index = 1; ; ++index) {
+                Inet_message in{}, out{};
+                in.op = 16;
+                in.arg = 0x8910; // SIOCGIFNAME
+                in.length = 40;
+                memcpy(in.data + 16, &index, sizeof(index));
+                error = peer->request(in, out);
+                if (error == -ENODEV) break;
+                if (error < 0) return error;
+                file->object->directory_entries.push_back(std::string(reinterpret_cast<char *>(out.data)) + "/");
+            }
+        }
+        return thread.files->install(std::move(file), r.rdx & O_CLOEXEC);
+    }
     if (cgroup_path(name)) return open_cgroup(thread, name, r.rdx);
     std::shared_ptr<File_ops> ops;
-    if (!name.compare(0, 9, "proc/sys/") && L4Re::Env::env()->get_cap<void>("bpf_loader").is_valid()) {
+    if (!name.compare(0, 13, "proc/sys/net/") &&
+        L4Re::Env::env()->get_cap<void>("linux_net_admin").is_valid() &&
+        L4Re::Env::env()->get_cap<void>("network").is_valid()) {
+        auto control = std::make_shared<Network_control>(name.substr(13));
+        State_release unlock;
+        long error = connect_network(control->peer);
+        if (error < 0) return error;
+        int value = 0;
+        error = control->request(false, value);
+        if (error < 0) return error;
+        ops = std::move(control);
+    } else if (!name.compare(0, 9, "proc/sys/") && L4Re::Env::env()->get_cap<void>("bpf_loader").is_valid()) {
         if (name == "proc/sys/kernel/unprivileged_bpf_disabled") ops = std::make_shared<Setting>('0');
         else if (name == "proc/sys/net/core/bpf_jit_enable" || name == "proc/sys/net/core/bpf_jit_kallsyms")
             ops = std::make_shared<Setting>('1');

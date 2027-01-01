@@ -2,6 +2,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
@@ -31,7 +32,12 @@ int main(int argc, char **argv)
         return 10;
     }
 
-    // 同じTaskの別fd間でも、必ずlwIPのTCP接続とIPv6 UDP配送を経由する。
+    struct stat owner;
+    CHECK(!fstat(listener, &owner) && owner.st_uid == getuid());
+    CHECK(fchown(listener, 0, -1) == -1 && errno == EPERM);
+    CHECK(!fstat(listener, &owner) && owner.st_uid == getuid());
+
+    // 同じTaskの別fd間でも、必ずNetstack3のTCP接続とIPv6 UDP配送を経由する。
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof(addr);
     if (argc > 1) {
@@ -78,6 +84,12 @@ int main(int argc, char **argv)
     CHECK(epoll_wait(ep, &event, 1, 500) == 1 && event.data.fd == udp && (event.events & EPOLLIN));
     CHECK(!close(ep));
     CHECK(recvfrom(udp, &c, 1, 0, NULL, NULL) == 1 && c == 'U');
+    // A single datagram larger than the L4 UTCB must arrive intact.
+    unsigned char sent[1400], received[sizeof(sent)];
+    for (unsigned i = 0; i < sizeof(sent); ++i) sent[i] = i % 251;
+    CHECK(sendto(udp, sent, sizeof(sent), 0, (void *)&addr6, size) == sizeof(sent));
+    CHECK(recv(udp, received, sizeof(received), 0) == sizeof(received));
+    for (unsigned i = 0; i < sizeof(sent); ++i) CHECK(sent[i] == received[i]);
     CHECK(!close(udp));
     CHECK(write(client, "X", 1) == 1);
     void *result;

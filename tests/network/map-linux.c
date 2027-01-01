@@ -34,6 +34,19 @@ int main(int argc, char **argv)
     CHECK(argc == 2);
     uint32_t app = 10123, other = 10124, first;
     uint8_t deny = 0, allow = 4, value;
+    if (!strcmp(argv[1], "traffic")) {
+        const char *path = "/sys/fs/bpf/netd_shared/map_netd_app_uid_stats_map";
+        union bpf_attr attr = {.pathname = (uintptr_t)path, .file_flags = BPF_F_RDONLY};
+        int fd = syscall(SYS_bpf, BPF_OBJ_GET, &attr, sizeof(attr));
+        CHECK(fd >= 0);
+        struct {
+            uint64_t rx_packets, rx_bytes, tx_packets, tx_bytes;
+        } stats = {0};
+        CHECK(!element(fd, BPF_MAP_LOOKUP_ELEM, &app, &stats, 0));
+        CHECK(stats.rx_packets && stats.tx_packets);
+        CHECK(stats.rx_bytes >= 512 * 1024 && stats.tx_bytes >= 512 * 1024);
+        return close(fd);
+    }
     if (!strcmp(argv[1], "vfs")) {
         const char *path = "/apex/com.android.tethering/etc/bpf/netd_shared";
         CHECK(open("/proc/sys/net/core/bpf_jit_enable", O_RDONLY | O_DIRECTORY) < 0 && errno == ENOTDIR);
@@ -70,6 +83,7 @@ int main(int argc, char **argv)
             CHECK(readlinkat(dir, name, target, sizeof(target)) == (ssize_t)strlen("/proc/self/fd"));
             CHECK(!memcmp(target, "/proc/self/fd", strlen("/proc/self/fd")));
             CHECK(syscall(SYS_getdents64, dir, entries, sizeof(entries)) > 0);
+            CHECK(syscall(SYS_getdents64, group, entries, sizeof(entries)) > 0);
             CHECK(!close(group));
             CHECK(!element(alias, BPF_MAP_LOOKUP_ELEM, &app, &value, 0) && value == deny);
             CHECK(element(alias, BPF_MAP_UPDATE_ELEM, &app, &allow, 0) == -1 && errno == EPERM);

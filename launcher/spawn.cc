@@ -1,4 +1,6 @@
 #include "registry.h"
+#include "../capcomp/include/page_pool.h"
+#include "../include/app_storage.h"
 
 namespace Android_launcher {
 // Lua 側で m() により絞った権限を保存する。生成時に親の名前空間を再検索しない。
@@ -151,9 +153,9 @@ long Principal::install(Spawn_reply &reply, char const *name, L4::Cap<void> sour
     for (unsigned i = 0; i < reply.count; ++i)
         if (!strcmp(reply.caps[i].name, name)) return -L4_EINVAL;
     auto &cap = reply.caps[reply.count];
-    cap.slot = Spawn_reply::slot_for(name, reply.count);
+    auto slot = Spawn_reply::slot_for(name, reply.count);
     long error = l4_error(task->map(L4Re::Env::env()->task(), source.fpage(rights),
-                                    L4::Cap<void>(cap.slot).snd_base()));
+                                    L4::Cap<void>(slot).snd_base()));
     if (error < 0) return error;
     strcpy(cap.name, name);
     ++reply.count;
@@ -169,6 +171,14 @@ long Principal::install_app(Spawn_reply &reply, App const &app, Spawn_server &se
         || l4_error(env->user_factory()->create(memory.get()) << app.quota << "allow=") < 0
         || l4_error(memory->create(tmp.get()) << l4_mword_t(4096)) < 0)
         return -L4_ENOMEM;
+    auto issuer = env->get_cap<void>("pool_issuer");
+    if (issuer.is_valid()) {
+        auto account = L4Re::Util::make_unique_cap<void>();
+        if (!account.is_valid() || Capcomp::Pool::send_cap(issuer.cap(), Capcomp::Pool::Account,
+                memory.get().cap(), account.get().cap()) < 0 ||
+            install(reply, "linux_pool", account.get(), L4_CAP_FPAGE_RS) < 0)
+            return -L4_ENOMEM;
+    }
     if (install(reply, "linux_memory", memory.get(), L4_CAP_FPAGE_RS) < 0
         || install(reply, "linux_files", app.files.get(), L4_CAP_FPAGE_R) < 0
         || install(reply, "linux_tmp", tmp.get(), L4_CAP_FPAGE_RW) < 0)
@@ -182,6 +192,27 @@ long Principal::install_app(Spawn_reply &reply, App const &app, Spawn_server &se
                || install(reply, "app_issuer", server.issuer.gate.get(), L4_CAP_FPAGE_R) < 0)
         return -L4_ENOMEM;
     return 0;
+}
+
+// The child receives only its channel. It cannot create a session or choose
+// other packages by changing a pathname or the uid in an open request.
+static long install_storage(Principal &entry, Spawn_reply &reply)
+{
+    auto factory = L4Re::Env::env()->get_cap<Storage::Factory>("f2fs");
+    if (!factory.is_valid()) return 0;
+    auto &name = entry.app_name.text;
+    if (!name[0] || name[0] == '.' || name[sizeof(name) - 1] || std::strchr(name, '/'))
+        return -L4_EINVAL;
+    auto scope = Capcomp::app_scope(entry.identity.uid, entry.gid, entry.identity.pid, name);
+    auto worker = L4Re::Util::make_unique_cap<Storage::Factory>();
+    auto channel = L4Re::Util::make_unique_cap<Storage::Channel>();
+    if (!worker.is_valid() || !channel.is_valid()) return -L4_ENOMEM;
+    Snd_fpage item;
+    long error = factory->worker(scope.pid, L4::Ipc::Small_buf(worker.get().cap()), item);
+    if (error < 0 || !item.cap_received()) return error < 0 ? error : -L4_EIO;
+    error = worker->restrict_to(scope, L4::Ipc::Small_buf(channel.get().cap()), item);
+    if (error < 0 || !item.cap_received()) return error < 0 ? error : -L4_EIO;
+    return entry.install(reply, "app_storage", channel.get(), L4_CAP_FPAGE_RS);
 }
 
 l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &reply, Snd_fpage &result)
@@ -215,6 +246,11 @@ l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &repl
         std::strcpy(entry->identity.context, app->context.c_str());
         long error = entry->install_app(reply, *app, *this);
         if (error < 0) return error;
+        if (requested && !delegating && !issuer.isolated_only && issuer.uid < 99000 &&
+            issuer.app.text[0]) {
+            error = install_storage(*entry, reply);
+            if (error < 0) return error;
+        }
     }
     for (auto const &grant : app ? app->grants : inherited) {
         auto error = entry->install(reply, grant.name.c_str(), grant.source.get(), grant.rights);

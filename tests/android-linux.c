@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <sched.h>
 #include <sys/mount.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,6 +160,7 @@ static void writer(void)
     int lmkd = atoi(getenv("ANDROID_SOCKET_lmkd"));
     CHECK(listen(server, 2) == 0 && listen(lmkd, 1) == 0);
     CHECK(set_property("ro.capcomp.fixture", "changed") == 0xb);
+    CHECK(set_property("ctl.interface_start", "aidl/artd") == 0x18);
     int attr = open("/proc/thread-self/attr/fscreate", O_WRONLY);
     char label[] = "u:object_r:local:s0";
     CHECK(attr >= 0 && write(attr, label, sizeof(label)) == sizeof(label));
@@ -262,11 +264,23 @@ static void log_and_fork(uint32_t *area, int stream)
     CHECK(prop >= 0);
     const char *view = mmap(NULL, 4096, PROT_READ, MAP_SHARED, prop, 0);
     CHECK(view != MAP_FAILED);
+    // Child accesses the first page before writing, writes the second directly,
+    // and exits without ever mapping the third.
+    volatile unsigned char *pages = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED);
+    pages[0] = 1;
+    pages[4096] = 2;
+    pages[8192] = 3;
     int ready[2];
     CHECK(pipe(ready) == 0);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        CHECK(pages[0] == 1);
+        pages[0] = 4;
+        pages[4096] = 5;
+        CHECK(pages[0] == 4 && pages[4096] == 5);
         log_packet(fd, "!child-debug");
         log_packet(fd, "child-log");
         struct sockaddr_un peer;
@@ -304,6 +318,8 @@ static void log_and_fork(uint32_t *area, int stream)
     close(ready[1]);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    CHECK(pages[0] == 1 && pages[4096] == 2 && pages[8192] == 3);
+    CHECK(munmap((void *)pages, 3 * 4096) == 0);
     struct sockaddr addr = {.sa_family = AF_UNSPEC};
     CHECK(!connect(fd, &addr, sizeof(addr)));
     CHECK(write(fd, "x", 1) < 0 && errno == EDESTADDRREQ);
@@ -397,6 +413,30 @@ static void app_transaction(int ready)
     close(ready);
     struct binder_transaction_data reply;
     pid_t pid = getpid();
+    // 転送できない返信を受け取っても、次の要求は同じ接続で処理できる。
+    CHECK(call(fd, BC_TRANSACTION, 0, 45, TF_ACCEPT_FDS, &pid, sizeof(pid), NULL, 0, &reply, NULL)
+          == BR_FAILED_REPLY);
+    const char *path = "/data/data/test.client/output";
+    int output = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(output >= 0);
+    char link[64], resolved[128] = {};
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", output);
+    CHECK(readlink(link, resolved, sizeof(resolved)) == (ssize_t)strlen(path) && !strcmp(resolved, path));
+    struct binder_fd_object obj = {.hdr.type = BINDER_TYPE_FD, .fd = output};
+    binder_size_t offset = 0;
+    CHECK(call(fd, BC_TRANSACTION, 0, 46, 0, &obj, sizeof(obj), &offset, 1, &reply, NULL) == BR_REPLY);
+    free_buffer(fd, reply);
+    CHECK(lseek(output, 0, SEEK_CUR) == 8193 && close(output) == 0);
+    int input = open(path, O_RDONLY);
+    struct stat status;
+    char sample[2];
+    CHECK(input >= 0 && fstat(input, &status) == 0 && status.st_size == 8193);
+    CHECK(pread(input, sample, 2, 8191) == 2 && !memcmp(sample, "ok", 2));
+    obj.fd = input;
+    CHECK(call(fd, BC_TRANSACTION, 0, 48, 0, &obj, sizeof(obj), &offset, 1, &reply, NULL) == BR_REPLY);
+    free_buffer(fd, reply);
+    close(input);
+    puts("PASS: Binder RAM file delegation and failed reply recovery.");
     CHECK(call(fd, BC_TRANSACTION, 0, 47, 0, &pid, sizeof(pid), NULL, 0, &reply, NULL) == BR_REPLY);
     CHECK(reply.data_size == sizeof(pid) && !memcmp((void *)(uintptr_t)reply.data.ptr.buffer, &pid, sizeof(pid)));
     free_buffer(fd, reply);
@@ -406,7 +446,7 @@ static void app_transaction(int ready)
 static void receive_app(int fd, int ready, pid_t pid)
 {
     void *buffer = binder_buffer(fd);
-    struct flat_binder_object context = {.hdr.type = BINDER_TYPE_BINDER};
+    struct flat_binder_object context = {.hdr.type = BINDER_TYPE_BINDER, .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS};
     CHECK(ioctl(fd, BINDER_SET_CONTEXT_MGR_EXT, &context) == 0);
     uint32_t enter = BC_ENTER_LOOPER;
     exchange(fd, &enter, sizeof(enter), NULL, 0);
@@ -414,6 +454,40 @@ static void receive_app(int fd, int ready, pid_t pid)
     close(ready);
     unsigned char bytes[256];
     struct binder_transaction_data request;
+    const unsigned codes[] = {45, 46, 48};
+    for (unsigned i = 0; i < 3; ++i) {
+        size_t n = exchange(fd, NULL, 0, bytes, sizeof(bytes));
+        CHECK(events(fd, bytes, n, &request, NULL) == BR_TRANSACTION && request.code == codes[i]);
+        if (request.code == 45) {
+            struct binder_fd_object bad = {.hdr.type = BINDER_TYPE_FD, .fd = fd};
+            binder_size_t offset = 0;
+            struct __attribute__((packed)) {
+                struct Free_command release;
+                struct Transaction_command reply;
+            } batch = {{BC_FREE_BUFFER, request.data.ptr.buffer}, {BC_REPLY, {
+                .data_size = sizeof(bad), .offsets_size = sizeof(offset),
+                .data.ptr = {(uintptr_t)&bad, (uintptr_t)&offset}}}};
+            n = exchange(fd, &batch, sizeof(batch), bytes, sizeof(bytes));
+            CHECK(!events(fd, bytes, n, NULL, NULL));
+            continue;
+        }
+        struct binder_fd_object obj;
+        CHECK(request.data_size == sizeof(obj));
+        memcpy(&obj, (void *)(uintptr_t)request.data.ptr.buffer, sizeof(obj));
+        CHECK(obj.hdr.type == BINDER_TYPE_FD);
+        char sample[2];
+        if (request.code == 46) {
+            CHECK(read(obj.fd, sample, 1) == -1 && errno == EBADF);
+            CHECK(lseek(obj.fd, 8191, SEEK_SET) == 8191 && write(obj.fd, "ok", 2) == 2);
+        } else {
+            CHECK(pread(obj.fd, sample, 2, 8191) == 2 && !memcmp(sample, "ok", 2));
+            CHECK(write(obj.fd, "x", 1) == -1 && errno == EBADF);
+            CHECK(mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, obj.fd, 0) == MAP_FAILED && errno == EACCES);
+        }
+        close(obj.fd);
+        free_buffer(fd, request);
+        call(fd, BC_REPLY, 0, 0, 0, &pid, sizeof(pid), NULL, 0, NULL, NULL);
+    }
     size_t size = exchange(fd, NULL, 0, bytes, sizeof(bytes));
     CHECK(events(fd, bytes, size, &request, NULL) == BR_TRANSACTION);
     CHECK(request.sender_pid == pid && request.sender_euid == 10001 && request.code == 47);
@@ -524,8 +598,250 @@ static void app_storage(void)
     CHECK(stat("/data/user/0/test.client/msg", &st) < 0);
 }
 
+static void external_storage(void)
+{
+    const char *dirs[] = {"data/test.client/files", "media/test.client", "obb/test.client"};
+    for (unsigned i = 0; i < 3; ++i) {
+        char path[128], data[8] = {};
+        snprintf(path, sizeof(path), "/sdcard/Android/%s/probe", dirs[i]);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            CHECK(errno == ENOENT);
+            fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            CHECK(fd >= 0 && write(fd, "persist", 7) == 7);
+            CHECK(fsync(fd) == 0);
+        }
+        CHECK(close(fd) == 0);
+        snprintf(path, sizeof(path), "/storage/emulated/0/Android/%s/probe", dirs[i]);
+        fd = open(path, O_RDONLY);
+        CHECK(fd >= 0 && read(fd, data, sizeof(data)) == 7 && !strcmp(data, "persist"));
+        struct stat st;
+        CHECK(fstat(fd, &st) == 0 && st.st_uid == 10001 && st.st_gid == 10002);
+        CHECK(close(fd) == 0);
+    }
+    const char *escape = "/sdcard/Android/data/test.client/link";
+    CHECK(symlink("/data/linux.dat", escape) == 0 || errno == EEXIST || errno == EROFS);
+    CHECK(open(escape, O_RDONLY) == -1 && errno == EACCES);
+    CHECK(open("/sdcard/Android/data/other.client/files/probe", O_RDONLY) == -1);
+}
+
+static void art_storage(int writable)
+{
+    const char *cache = "/data/dalvik-cache/x86_64/mine";
+    const char *ref = "/data/misc/profiles/ref/test.client/primary.prof";
+    const char *cur = "/data/misc/profiles/cur/0/shared.client/primary.prof";
+    char buffer[6];
+    int fd = open(cache, O_RDONLY);
+    CHECK(fd >= 0 && read(fd, buffer, 5) == 5 && !memcmp(buffer, "cache", 5));
+    CHECK(fchmod(fd, 0666) < 0 && close(fd) == 0);
+    CHECK(open(cache, O_RDWR) < 0);
+    CHECK(open("/data/dalvik-cache/x86_64/other", O_RDONLY) < 0);
+    fd = open(ref, O_RDONLY);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(open(ref, O_WRONLY | O_TRUNC) < 0);
+    CHECK(open("/data/misc/profiles/cur/0/other.client/primary.prof", O_WRONLY | O_CREAT, 0600) < 0);
+    fd = open(cur, writable ? O_RDWR | O_CREAT : O_RDONLY, 0600);
+    CHECK(fd >= 0);
+    // Exercise data blocks beyond the inline inode area, as Profile Saver
+    // does. Read back the previous boot's bytes before writing anything.
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0);
+    char profile[8192] = "pro";
+    profile[sizeof(profile) - 1] = '!';
+    if (!st.st_size && writable)
+        CHECK(write(fd, profile, sizeof(profile)) == sizeof(profile));
+    char saved[sizeof(profile)];
+    CHECK(pread(fd, saved, sizeof(saved), 0) == sizeof(saved));
+    CHECK(!memcmp(profile, saved, sizeof(profile)));
+    CHECK(close(fd) == 0);
+}
+
+// Exercise the first handoff while I/O on the same description is in flight.
+// pread must leave the offset shared with the receiver untouched.
+struct transfer_reader {
+    pthread_barrier_t start;
+    int fd;
+    char expected;
+};
+
+static void *read_during_handoff(void *arg)
+{
+    struct transfer_reader *reader = arg;
+    pthread_barrier_wait(&reader->start);
+    for (unsigned i = 0; i < 64; ++i) {
+        char byte;
+        CHECK(pread(reader->fd, &byte, 1, 0) == 1 && byte == reader->expected);
+    }
+    return NULL;
+}
+
+// Only the parent has the volume capability. The child can access the two
+// inherited descriptions and the FD in the Binder reply, even after unlink.
+static void storage_transfer(void)
+{
+    int manager = open("/dev/binder", O_RDWR | O_CLOEXEC);
+    int ready[2];
+    CHECK(manager >= 0 && pipe(ready) == 0);
+    int file = open("/data/linux.dat", O_RDONLY);
+    int alias = dup(file);
+    CHECK(file >= 0 && alias >= 0 && lseek(file, 1, SEEK_SET) == 1);
+    CHECK(flock(file, LOCK_SH) == 0);
+    int mapped = open("/data/inherited", O_RDWR | O_CREAT, 0600);
+    int rw = mapped >= 0;
+    if (rw) {
+        CHECK(ftruncate(mapped, 4096) == 0);
+    } else {
+        CHECK(errno == EROFS);
+        mapped = open("/data/inherited", O_RDONLY);
+    }
+    CHECK(mapped >= 0);
+    int prot = rw ? PROT_READ | PROT_WRITE : PROT_READ;
+    char *shared = mmap(NULL, 4096, prot, MAP_SHARED, mapped, 0);
+    char *until_exit = mmap(NULL, 4096, prot, MAP_SHARED, mapped, 0);
+    CHECK(shared != MAP_FAILED && until_exit != MAP_FAILED && close(mapped) == 0);
+    if (rw) {
+        shared[0] = 'P';
+        shared[1] = '-';
+    }
+    struct flock range = {.l_type = F_RDLCK, .l_start = 1, .l_len = 3};
+    CHECK(fcntl(file, F_SETLK, &range) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    struct binder_transaction_data message;
+    struct binder_fd_object object;
+    binder_size_t offset = 0;
+    char data[16] = {0};
+    if (!pid) {
+        close(ready[1]);
+        CHECK(unshare(CLONE_NEWNS) == 0);
+        CHECK(mount("/mnt/user/0", "/storage", NULL, MS_BIND | MS_REC, NULL) == 0);
+        CHECK(syscall(SYS_setresgid, 10002, 10002, 10002) == 0);
+        CHECK(syscall(SYS_setresuid, 10001, 10001, 10001) == 0);
+        external_storage();
+        art_storage(rw);
+        CHECK(open("/data/linux.dat", O_RDONLY) < 0);
+        CHECK(read(alias, data, 2) == 2 && !memcmp(data, "in", 2));
+        CHECK(lseek(file, 0, SEEK_CUR) == 3);
+        CHECK(write(file, data, 1) < 0 && errno == EBADF);
+        range.l_type = F_WRLCK;
+        CHECK(fcntl(file, F_GETLK, &range) == 0 && range.l_type == F_RDLCK);
+        CHECK(flock(alias, LOCK_EX | LOCK_NB) == 0);
+        CHECK(close(alias) == 0);
+        int binder = open("/dev/binder", O_RDWR | O_CLOEXEC);
+        binder_buffer(binder);
+        CHECK(read(ready[0], data, 1) == 1);
+        int writable = data[0] == 'G';
+        CHECK(rw == writable && shared[0] == (rw ? 'P' : 'C'));
+        if (rw) {
+            shared[0] = 'C';
+            CHECK(msync(shared, 4096, MS_SYNC) == 0);
+        }
+        CHECK(munmap(shared, 4096) == 0);
+        // Leave the last inherited view open. Task exit must release it and
+        // make the write visible even without an explicit msync or munmap.
+        if (rw) until_exit[1] = 'X';
+        object = (struct binder_fd_object){.hdr.type = BINDER_TYPE_FD, .fd = file};
+        CHECK(call(binder, BC_TRANSACTION, 0, 61, TF_ACCEPT_FDS, &object, sizeof(object),
+                   &offset, 1, &message, NULL) == BR_REPLY);
+        CHECK(message.data_size == sizeof(object));
+        memcpy(&object, (void *)(uintptr_t)message.data.ptr.buffer, sizeof(object));
+        free_buffer(binder, message);
+        CHECK(object.hdr.type == BINDER_TYPE_FD);
+        CHECK(fcntl(object.fd, F_GETFD) == FD_CLOEXEC);
+        struct stat st;
+        if (!writable) {
+            CHECK(pread(object.fd, data, 5, 0) == 5 && !memcmp(data, "linux", 5));
+            _exit(0);
+        }
+        CHECK(fstat(object.fd, &st) == 0 && st.st_nlink == 0);
+        CHECK(read(object.fd, data, 2) == 2 && !memcmp(data, "bc", 2));
+        CHECK(write(object.fd, "X", 1) == 1);
+        CHECK(fsync(object.fd) == 0);
+        CHECK(close(object.fd) == 0 && close(file) == 0);
+        _exit(0);
+    }
+
+    close(ready[0]);
+    binder_buffer(manager);
+    struct flat_binder_object context = {.hdr.type = BINDER_TYPE_BINDER, .flags = FLAT_BINDER_FLAG_ACCEPTS_FDS};
+    CHECK(ioctl(manager, BINDER_SET_CONTEXT_MGR_EXT, &context) == 0);
+    uint32_t enter = BC_ENTER_LOOPER;
+    exchange(manager, &enter, sizeof(enter), NULL, 0);
+    CHECK(munmap(shared, 4096) == 0);
+    CHECK(munmap(until_exit, 4096) == 0);
+    int output = open("/data/exchange", O_CREAT | O_TRUNC | O_RDWR, 0600);
+    int writable = output >= 0;
+    if (!writable) {
+        CHECK(errno == EROFS);
+        CHECK(write(ready[1], "R", 1) == 1);
+    } else {
+        CHECK(write(output, "abcd", 4) == 4 && lseek(output, 1, SEEK_SET) == 1);
+        CHECK(rename("/data/exchange", "/data/renamed") == 0 && unlink("/data/renamed") == 0);
+        CHECK(write(ready[1], "G", 1) == 1);
+    }
+    unsigned char bytes[256];
+    size_t n = exchange(manager, NULL, 0, bytes, sizeof(bytes));
+    CHECK(events(manager, bytes, n, &message, NULL) == BR_TRANSACTION && message.code == 61);
+    CHECK(message.data_size == sizeof(object));
+    memcpy(&object, (void *)(uintptr_t)message.data.ptr.buffer, sizeof(object));
+    free_buffer(manager, message);
+    CHECK(lseek(file, 0, SEEK_CUR) == 3);
+    CHECK(read(object.fd, data, 2) == 2 && !memcmp(data, "ux", 2));
+    CHECK(write(object.fd, "X", 1) == -1 && errno == EBADF);
+    CHECK(mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, object.fd, 0) == MAP_FAILED && errno == EACCES);
+    CHECK(close(object.fd) == 0);
+    object.fd = writable ? output : file;
+    struct transfer_reader reader = {.fd = object.fd, .expected = writable ? 'a' : 'l'};
+    pthread_t worker;
+    CHECK(pthread_barrier_init(&reader.start, NULL, 2) == 0);
+    CHECK(pthread_create(&worker, NULL, read_during_handoff, &reader) == 0);
+    pthread_barrier_wait(&reader.start);
+    call(manager, BC_REPLY, 0, 0, 0, &object, sizeof(object), &offset, 1, NULL, NULL);
+    CHECK(pthread_join(worker, NULL) == 0);
+    CHECK(pthread_barrier_destroy(&reader.start) == 0);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    if (writable) {
+        CHECK(lseek(output, 0, SEEK_CUR) == 4);
+        CHECK(pread(output, data, 4, 0) == 4 && !memcmp(data, "abcX", 4));
+        CHECK(close(output) == 0);
+    }
+    mapped = open("/data/inherited", O_RDONLY);
+    CHECK(mapped >= 0 && read(mapped, data, 2) == 2 && !memcmp(data, "CX", 2));
+    // The harness cuts power after this test. Check visibility before
+    // requesting durability for the next boot.
+    if (rw) CHECK(fsync(mapped) == 0);
+    CHECK(close(mapped) == 0);
+    CHECK(lseek(alias, 0, SEEK_CUR) == 5);
+    int independent = open("/data/linux.dat", O_RDONLY);
+    CHECK(independent >= 0);
+    CHECK(flock(independent, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN);
+    CHECK(close(alias) == 0 && close(file) == 0);
+    CHECK(flock(independent, LOCK_EX | LOCK_NB) == 0);
+    CHECK(close(independent) == 0);
+    puts("PASS: F2FS fork and Binder FD transfer.");
+}
+
 static void boot_log(void)
 {
+    CHECK(syscall(SYS_setpriority, 0, 0, -8) == 0);
+    CHECK(syscall(SYS_getpriority, 0, 0) == 28);
+    int priority = 1;
+    CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &priority) < 0 && errno == EPERM);
+    const char *inherited = getenv("ANDROID_FILE__dev_kmsg");
+    CHECK(inherited && atoi(inherited) > 2);
+    int kmsg = atoi(inherited);
+    const char debug[] = "<7>kmsg-debug\n";
+    const char warning[] = "<4>kmsg-warning\n";
+    CHECK(write(kmsg, debug, sizeof(debug) - 1) == sizeof(debug) - 1);
+    CHECK(write(kmsg, warning, sizeof(warning) - 1) == sizeof(warning) - 1);
+    CHECK(!close(kmsg));
+    kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    CHECK(kmsg >= 0 && fcntl(kmsg, F_GETFD) == FD_CLOEXEC);
+    const char error[] = "<3>kmsg-error\n";
+    CHECK(write(kmsg, debug, sizeof(debug) - 1) == sizeof(debug) - 1);
+    CHECK(write(kmsg, error, sizeof(error) - 1) == sizeof(error) - 1);
+    CHECK(!close(kmsg));
     int fd = local_connect(SOCK_DGRAM, "/dev/socket/logdw");
     CHECK(fd >= 0);
     log_packet(fd, "boot-filtered");
@@ -574,6 +890,11 @@ static void check_profiles(void)
 
 static void legacy(void)
 {
+    CHECK(syscall(SYS_getpriority, 0, 0) == 40);
+    char groups[256] = {0};
+    int cgroup = open("/proc/self/cgroup", O_RDONLY);
+    CHECK(cgroup >= 0 && read(cgroup, groups, sizeof(groups) - 1) > 0 && !close(cgroup));
+    CHECK(strstr(groups, "1:cpu:/top-app\n") && strstr(groups, "2:cpuset:/foreground\n"));
     check_profiles();
     const char *names[] = {"zygote", "usap_pool_primary", "dnsproxyd", "fwmarkd", "lmkd"};
     for (unsigned i = 0; i < sizeof(names)/sizeof(*names); ++i) {
@@ -595,6 +916,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "boot")) boot_log();
     else if (!strcmp(argv[1], "legacy")) legacy();
     else if (!strcmp(argv[1], "app")) app_storage();
+    else if (!strcmp(argv[1], "transfer")) storage_transfer();
     else if (!strcmp(argv[1], "writer")) writer();
     else reader();
     return 0;

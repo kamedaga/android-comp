@@ -129,6 +129,13 @@ uint32_t update(std::string_view request)
         return 0x0010;
     if (name.substr(0, 3) == "ro.")
         return 0x000b;
+    // Only servicemanager holds this capability. Control requests are not
+    // properties and must never enter the shared property area.
+    if (name == "ctl.interface_start" && value == "aidl/artd") {
+        auto start = L4Re::Env::env()->get_cap<L4::Semaphore>("start_artd");
+        if (!start.is_valid()) return 0x0018;
+        return l4_ipc_error(start->up(), l4_utcb()) ? 0x0024 : 0;
+    }
     if (name.substr(0, 4) == "ctl.")
         return 0x0018;
     auto area = reinterpret_cast<Area *>(writer->data);
@@ -143,6 +150,10 @@ uint32_t update(std::string_view request)
     if (!ok)
         return 0x0024;
     notify_readers();
+    if (name == "sys.boot_completed" && value == "1") {
+        auto ready = L4Re::Env::env()->get_cap<L4::Semaphore>("boot_complete");
+        if (ready.is_valid()) ready->up();
+    }
     if (name == "logd.ready" && value == "true") {
         auto ready = L4Re::Env::env()->get_cap<L4::Semaphore>("log_ready");
         if (ready.is_valid())
@@ -175,6 +186,9 @@ long prepare_property_mapping(File_object &file)
 void initialize_properties(File_namespace &files)
 {
     auto env = L4Re::Env::env();
+    auto boot = env->get_cap<L4::Semaphore>("wait_for_boot");
+    if (boot.is_valid() && l4_error(boot->down(L4_IPC_NEVER)) < 0)
+        fail("Cannot wait for boot completion");
     auto source = env->get_cap<L4Re::Dataspace>("prop_writer");
     bool initialize = source.is_valid();
     if (!initialize)

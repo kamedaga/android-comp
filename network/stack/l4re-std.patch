@@ -1,0 +1,73 @@
+--- a/library/Cargo.toml
++++ b/library/Cargo.toml
+@@ -81,6 +81,7 @@
+ ]
+ 
+ [patch.crates-io]
++libc = { path = "../libc" }
+ # See comments in `library/rustc-std-workspace-core/README.md` for what's going on here
+ rustc-std-workspace-core = { path = 'rustc-std-workspace-core' }
+ rustc-std-workspace-alloc = { path = 'rustc-std-workspace-alloc' }
+--- a/library/std/src/sys/net/connection/mod.rs
++++ b/library/std/src/sys/net/connection/mod.rs
+@@ -1,6 +1,6 @@
+ cfg_select! {
+     any(
+-        all(target_family = "unix", not(target_os = "l4re")),
++        target_family = "unix",
+         target_os = "windows",
+         target_os = "hermit",
+         all(target_os = "wasi", any(target_env = "p2", target_env = "p3")),
+--- a/library/std/src/sys/random/mod.rs
++++ b/library/std/src/sys/random/mod.rs
+@@ -1,4 +1,12 @@
+ cfg_select! {
++    target_os = "l4re" => {
++        pub fn fill_bytes(bytes: &mut [u8]) {
++            unsafe extern "Rust" {
++                safe fn l4re_random(bytes: &mut [u8]);
++            }
++            l4re_random(bytes);
++        }
++    }
+     // Tier 1
+     any(target_os = "linux", target_os = "android") => {
+         mod linux;
+@@ -52,7 +60,6 @@
+     any(
+         target_os = "aix",
+         target_os = "hurd",
+-        target_os = "l4re",
+         target_os = "nto",
+     ) => {
+         mod unix_legacy;
+--- a/libc/src/unix/linux_like/l4re/uclibc/x86_64/mod.rs
++++ b/libc/src/unix/linux_like/l4re/uclibc/x86_64/mod.rs
+@@ -56,9 +56,12 @@
+         pub st_size: crate::off_t,
+         pub st_blksize: crate::blksize_t,
+         pub st_blocks: crate::blkcnt64_t,
+-        pub st_atim: crate::timespec,
+-        pub st_mtim: crate::timespec,
+-        pub st_ctim: crate::timespec,
++        pub st_atime: time_t,
++        pub st_atime_nsec: c_long,
++        pub st_mtime: time_t,
++        pub st_mtime_nsec: c_long,
++        pub st_ctime: time_t,
++        pub st_ctime_nsec: c_long,
+         st_pad4: [c_long; 3],
+     }
+ 
+@@ -414,3 +417,11 @@
+ pub const VTIME: usize = 0x5;
+ pub const VWERASE: usize = 0xe;
+ pub const XTABS: crate::tcflag_t = 0x1800;
++
++extern "C" {
++    pub fn stat64(path: *const c_char, buf: *mut stat64) -> c_int;
++    pub fn lstat64(path: *const c_char, buf: *mut stat64) -> c_int;
++    pub fn futimens(fd: c_int, times: *const crate::timespec) -> c_int;
++    pub fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_int) -> c_int;
++    pub fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
++}

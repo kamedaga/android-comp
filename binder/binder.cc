@@ -4,6 +4,7 @@
 #include <l4/re/env>
 #include <cerrno>
 #include <fcntl.h>
+#include <optional>
 
 namespace Capcomp {
 using namespace Binder;
@@ -115,6 +116,7 @@ long handle_command(Thread_state &thread, Binder_device &device, Looper &state, 
             return -EINVAL;
         bool refresh = device.objects.release_buffer(slot->second.holds);
         // FDAのfdは受信バッファに属する。先にcloseされて番号が再利用された場合は残す。
+        Files_guard descriptors(!slot->second.borrowed.empty());
         if (auto table = device.files.lock())
             for (auto token : slot->second.borrowed)
                 table->close_if_current(token);
@@ -217,20 +219,103 @@ long handle_command(Thread_state &thread, Binder_device &device, Looper &state, 
     }
 }
 
+long read_events(Thread_state &thread, Binder_device &device, unsigned fd,
+                 Looper &state, Write_read &request, bool nonblock)
+{
+    auto &space = *thread.process->address_space;
+    long result = 0;
+    while (!deliver(*thread.process, device, thread.tid, state)) {
+        if (nonblock || (!state.entered && !state.awaiting())) {
+            result = -EAGAIN;
+            break;
+        }
+        if (thread.process->group_exiting || signal_ready(thread)) {
+            result = -EINTR;
+            break;
+        }
+        // close と待機登録の間に通知を落とさない。待機中は両方を解放する。
+        Files_guard descriptors;
+        if (!thread.files->refers_to(fd, &device)) {
+            result = -EBADF;
+            break;
+        }
+        state.waiting = !state.awaiting() && state.stack.empty();
+        if (state.awaiting() && state.direct_reply())
+            wait_reply(thread, device, state);
+        else if (state.direct_wait())
+            wait_request(thread, device, fd, state);
+        else
+            device.work.wait(thread);
+        state.waiting = false;
+        // stopProcessは別スレッドからdriver fdを閉じる。番号が再利用されても旧接続で待ち続けない。
+        if (!thread.files->refers_to(fd, &device)) {
+            result = -EBADF;
+            break;
+        }
+    }
+    auto &out = state.events;
+    // 読取り専用ioctlでBr_complete等だけ先に積まれており、到着済みの要求/応答があるなら同じioctlで返す。
+    if (result >= 0 && !request.write_size && !out.empty()
+        && out.size() + sizeof(Br_spawn) + sizeof(Br_transaction_secctx) + sizeof(Transaction) + sizeof(uint64_t)
+           <= request.read_size - request.read_consumed) {
+        bool has_txn = false;
+        for (size_t off = 0; off < out.size(); ) {
+            uint32_t op;
+            std::memcpy(&op, out.data() + off, sizeof(op));
+            if (op == Br_transaction || op == Br_transaction_secctx || op == Br_reply
+                || op == Br_dead || op == Br_failed) {
+                has_txn = true;
+                break;
+            }
+            off += sizeof(op) + ((op >> 16) & 0x3fff);
+        }
+        if (!has_txn && !deliver_next(*thread.process, device, thread.tid, state) && state.direct_wait()) {
+            if (!poll_direct_request(thread, device, fd, state))
+                deliver_next(*thread.process, device, thread.tid, state);
+        }
+    }
+    size_t length = 0;
+    bool delivered = false;
+    while (length < out.size()) {
+        uint32_t op;
+        std::memcpy(&op, out.data() + length, sizeof(op));
+        size_t bytes = sizeof(op) + ((op >> 16) & 0x3fff);
+        if (length + bytes > request.read_size - request.read_consumed)
+            break;
+        if (op == Br_transaction || op == Br_transaction_secctx) delivered = true;
+        length += bytes;
+    }
+    uintptr_t dest = request.read_buffer + request.read_consumed;
+    if (!length && result >= 0)
+        result = -ENOSPC;
+    else if (length && !Guest_access(space).copy_out(dest, out.data(), length))
+        result = -EFAULT;
+    else if (length) {
+        // Do not boost a queued request until BR_TRANSACTION fits in the read buffer.
+        if (delivered && !state.stack.empty()) inherit_priority(thread, state.stack.back());
+        request.read_consumed += length;
+        out.erase(out.begin(), out.begin() + length);
+    }
+    return result;
+}
+
 long write_read(Thread_state &thread, Binder_device &device, unsigned fd, uintptr_t address, bool nonblock)
 {
     auto &space = *thread.process->address_space;
     Write_read request;
-    if (!space.writable(address, sizeof(request)) || !Guest_access(space).load(address, request))
-        return -EFAULT;
-    if (request.write_consumed > request.write_size || request.read_consumed > request.read_size
-        || request.write_size > Buffer_limit || request.read_size > Buffer_limit)
-        return -EINVAL;
-    if ((request.write_size && !space.readable(request.write_buffer, request.write_size))
-        || (request.read_size && !space.writable(request.read_buffer, request.read_size)))
-        return -EFAULT;
+    {
+        Guest_access access(space);
+        if (!access.output(address, sizeof(request)) || !access.load(address, request))
+            return -EFAULT;
+        if (request.write_consumed > request.write_size || request.read_consumed > request.read_size
+            || request.write_size > Buffer_limit || request.read_size > Buffer_limit)
+            return -EINVAL;
+        if ((request.write_size && !access.input(request.write_buffer, request.write_size))
+            || (request.read_size && !access.output(request.read_buffer, request.read_size)))
+            return -EFAULT;
+    }
     long result = 0;
-    auto &state = device.looper(thread.tid);
+    std::optional<Device_scope> owner;
     bool will_read = request.read_consumed < request.read_size && !nonblock;
     while (request.write_consumed < request.write_size) {
         uintptr_t command_address = request.write_buffer + request.write_consumed;
@@ -259,84 +344,27 @@ long write_read(Thread_state &thread, Binder_device &device, unsigned fd, uintpt
                 break;
             }
         }
+        // 次のコマンドの引数を読む間は他の looper が進める。最後の送信から
+        // 受信先の登録までは一続きにし、実際に眠る時点でロックを手放す。
+        owner.emplace(device.mutex);
+        auto &state = device.looper(thread.tid);
         result = handle_command(thread, device, state, operation, argument, will_read && consumed == remaining);
         if (result < 0)
             break;
         request.write_consumed += consumed;
+        if (request.write_consumed < request.write_size)
+            owner.reset();
     }
-    if (result >= 0 && request.read_consumed < request.read_size) {
-        while (!deliver(*thread.process, device, thread.tid, state)) {
-            if (nonblock || (!state.entered && !state.awaiting())) {
-                result = -EAGAIN;
-                break;
-            }
-            if (thread.process->group_exiting || signal_ready(thread)) {
-                result = -EINTR;
-                break;
-            }
-            state.waiting = !state.awaiting() && state.stack.empty();
-            if (state.awaiting() && state.direct_reply())
-                wait_reply(thread, device, state);
-            else if (state.direct_wait())
-                wait_request(thread, device, fd, state);
-            else
-                device.work.wait(thread);
-            state.waiting = false;
-            // stopProcessは別スレッドからdriver fdを閉じる。番号が再利用されても旧接続で待ち続けない。
-            auto current = thread.files->get(fd);
-            if (!current || current->object->ops.get() != &device) {
-                result = -EBADF;
-                break;
-            }
-        }
-        auto &out = state.events;
-        // 読取り専用ioctlでBr_complete等だけ先に積まれており、到着済みの要求/応答があるなら同じioctlで返す。
-        if (result >= 0 && !request.write_size && !out.empty()
-            && out.size() + sizeof(Br_spawn) + sizeof(Br_transaction_secctx) + sizeof(Transaction) + sizeof(uint64_t)
-               <= request.read_size - request.read_consumed) {
-            bool has_txn = false;
-            for (size_t off = 0; off < out.size(); ) {
-                uint32_t op;
-                std::memcpy(&op, out.data() + off, sizeof(op));
-                if (op == Br_transaction || op == Br_transaction_secctx || op == Br_reply
-                    || op == Br_dead || op == Br_failed) {
-                    has_txn = true;
-                    break;
-                }
-                off += sizeof(op) + ((op >> 16) & 0x3fff);
-            }
-            if (!has_txn && !deliver_next(*thread.process, device, thread.tid, state) && state.direct_wait()) {
-                if (!poll_direct_request(thread, device, fd, state))
-                    deliver_next(*thread.process, device, thread.tid, state);
-            }
-        }
-        size_t length = 0;
-        bool delivered = false;
-        while (length < out.size()) {
-            uint32_t op;
-            std::memcpy(&op, out.data() + length, sizeof(op));
-            size_t bytes = sizeof(op) + ((op >> 16) & 0x3fff);
-            if (length + bytes > request.read_size - request.read_consumed)
-                break;
-            if (op == Br_transaction || op == Br_transaction_secctx) delivered = true;
-            length += bytes;
-        }
-        uintptr_t dest = request.read_buffer + request.read_consumed;
-        if (!length && result >= 0)
-            result = -ENOSPC;
-        else if (length && !Guest_access(space).copy_out(dest, out.data(), length))
-            result = -EFAULT;
-        else if (length) {
-            // Do not boost a queued request until BR_TRANSACTION fits in the read buffer.
-            if (delivered && !state.stack.empty()) inherit_priority(thread, state.stack.back());
-            request.read_consumed += length;
-            out.erase(out.begin(), out.begin() + length);
-        }
-    }
-    if (!Guest_access(space).store(address, request))
-        return -EFAULT;
+    if (!owner)
+        owner.emplace(device.mutex);
+    auto &state = device.looper(thread.tid);
+    if (result >= 0 && request.read_consumed < request.read_size)
+        result = read_events(thread, device, fd, state, request, nonblock);
     if (!state.events.empty())
         device.readiness.notify(Ready_read);
+    owner.reset();
+    if (!Guest_access(space).store(address, request))
+        return -EFAULT;
     return result;
 }
 }
@@ -356,10 +384,11 @@ static long open_binder(Thread_state &thread, std::string const &name, unsigned 
     return 0;
 }
 
-long Binder_device::map(Thread_state &thread, uintptr_t address, size_t size,
-                        unsigned flags, bool fixed, uint64_t offset)
+long Binder_device::map(Thread_state &thread, Map_request request)
 {
-    if (flags != PF_R || fixed || offset) return -EINVAL;
+    if (request.flags != PF_R || request.fixed || request.offset) return -EINVAL;
+    auto address = request.address;
+    auto size = request.size;
     auto &device = *this;
     if (device.buffer || size > Buffer_limit)
         return -EINVAL;
@@ -391,23 +420,20 @@ long Binder_device::map(Thread_state &thread, uintptr_t address, size_t size,
     return address;
 }
 
-long Binder_device::ioctl(Thread_state &thread, Registers const &r)
+long Binder_device::ioctl(Thread_state &thread, File_description &description, Registers const &r)
 {
     auto fd = uint32_t(r.rdi);
-    // write_readはIPC待機中にロックを外す。別スレッドがcloseしてもdeviceを保持する。
-    auto description = thread.files->share(fd);
-    if (!description || description->object->ops.get() != this)
-        return -EBADF;
+    bool nonblock = __atomic_load_n(&description.status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK;
     auto &device = *this;
     if (r.rsi == Write_read_ioctl) {
         if (device.hardware && !device.objects.receiver.is_valid())
             return -ENODEV;
-        return write_read(thread, device, fd, r.rdx,
-                          __atomic_load_n(&description->status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
+        return write_read(thread, device, fd, r.rdx, nonblock);
     }
     auto &space = *thread.process->address_space;
     if (r.rsi == Version_ioctl)
         return Guest_access(space).store(r.rdx, int32_t(8)) ? 0 : -EFAULT;
+    Device_scope owner(mutex);
     if (r.rsi == Max_threads_ioctl || r.rsi == Spam_ioctl) {
         uint32_t value;
         if (!Guest_access(space).load(r.rdx, value))
@@ -421,10 +447,12 @@ long Binder_device::ioctl(Thread_state &thread, Registers const &r)
     if (device.hardware && !device.objects.receiver.is_valid() && r.rsi != Thread_exit_ioctl)
         return -ENODEV;
     if (r.rsi == Context_ioctl) {
+        Files_guard files;
         int32_t ignored;
         return Guest_access(space).load(r.rdx, ignored) ? bind_manager(device, *thread.filesystem->root, {}) : -EFAULT;
     }
     if (r.rsi == Context_ext_ioctl) {
+        Files_guard files;
         Flat_object object;
         if (!Guest_access(space).load(r.rdx, object))
             return -EFAULT;

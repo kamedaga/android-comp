@@ -173,27 +173,30 @@ static int monitor(int fd)
 }
 
 // Binder で受け取った端点から SCM_RIGHTS で別の FD を返す。
-static void stream_rights(int socket_fd, int file)
+static void stream_rights(int socket_fd, bool send, int *files, size_t count)
 {
-    char byte = 'c';
+    char byte = send ? 'c' : 0;
     struct iovec v = {&byte, 1};
-    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(3 * sizeof(int))]; } control = {0};
+    size_t size = count * sizeof(int);
+    require(CMSG_SPACE(size) <= sizeof(control.bytes), "control buffer size");
     struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1,
-                         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+                         .msg_control = control.bytes, .msg_controllen = CMSG_SPACE(size)};
     struct cmsghdr *h = CMSG_FIRSTHDR(&msg);
-    if (file >= 0) {
+    if (send) {
         h->cmsg_level = SOL_SOCKET;
         h->cmsg_type = SCM_RIGHTS;
-        h->cmsg_len = CMSG_LEN(sizeof(file));
-        memcpy(CMSG_DATA(h), &file, sizeof(file));
-        require(sendmsg(socket_fd, &msg, 0) == 1, "pass descriptor through delegated stream");
-    } else {
-        require(recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC) == 1 && byte == 'c'
-                && CMSG_FIRSTHDR(&msg) && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS
-                && h->cmsg_len == CMSG_LEN(sizeof(file)), "receive delegated stream rights");
-        memcpy(&file, CMSG_DATA(h), sizeof(file));
-        require(fcntl(file, F_GETFD) == FD_CLOEXEC && !close(file), "received file flags");
+        h->cmsg_len = CMSG_LEN(size);
+        memcpy(CMSG_DATA(h), files, size);
+        require(sendmsg(socket_fd, &msg, 0) == 1, "pass descriptors through delegated stream");
+        return;
     }
+    require(recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC) == 1 && byte == 'c'
+            && !(msg.msg_flags & MSG_CTRUNC) && CMSG_FIRSTHDR(&msg) && h->cmsg_level == SOL_SOCKET
+            && h->cmsg_type == SCM_RIGHTS && h->cmsg_len == CMSG_LEN(size), "receive delegated stream rights");
+    memcpy(files, CMSG_DATA(h), size);
+    for (size_t i = 0; i < count; ++i)
+        require(fcntl(files[i], F_GETFD) == FD_CLOEXEC, "received file flags");
 }
 
 enum { Array_fds = 10 };
@@ -229,7 +232,24 @@ static void send_array(int fd, uint32_t handle, int file)
     while (!(event = events(fd, out, n, &reply, NULL)))
         n = exchange(fd, NULL, 0, out, sizeof(out));
     require(event == BR_REPLY && reply.data_size == sizeof(int), "array reply");
-    stream_rights(sockets[0], -1);
+    int received, nested[3];
+    stream_rights(sockets[0], false, &received, 1);
+    require(!close(received), "close transferred file");
+    stream_rights(sockets[0], false, nested, 3);
+    char byte;
+    require(pread(nested[0], &byte, 1, 0) == 1 && byte == 'a', "first memfd");
+    require(pread(nested[2], &byte, 1, 0) == 1 && byte == 'b', "second memfd");
+    stream_rights(nested[1], true, &file, 1);
+    for (unsigned i = 0; i < 3; ++i)
+        require(!close(nested[i]), "close received descriptor");
+    int ends[2][2];
+    for (unsigned side = 0; side < 2; ++side)
+        stream_rights(sockets[0], false, ends[side], 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        stream_rights(ends[0][i], true, &file, 1);
+        stream_rights(ends[1][i], false, &received, 1);
+        require(!close(received) && !close(ends[0][i]) && !close(ends[1][i]), "close reunited endpoints");
+    }
     close(sockets[0]);
     close(sockets[1]);
     free_buffer(fd, reply);
@@ -248,7 +268,25 @@ static void receive_array(int fd, struct binder_transaction_data request, struct
     char byte;
     require(read(fds[0], &byte, 1) == 1 && byte == 'a'
             && read(fds[1], &byte, 1) == 1 && byte == 'b', "stream aliases preserve unread bytes");
-    stream_rights(fds[0], fds[2]);
+    stream_rights(fds[0], true, &fds[2], 1);
+    int nested[2];
+    require(!socketpair(AF_UNIX, SOCK_STREAM, 0, nested), "nested stream pair");
+    // WebView の合成処理と同じ組合せ。38 個の cap は 1 回の IPC に収まらない。
+    int batch[] = {syscall(SYS_memfd_create, "first", MFD_CLOEXEC), nested[1],
+                   syscall(SYS_memfd_create, "second", MFD_CLOEXEC)};
+    require(write(batch[0], "a", 1) == 1 && write(batch[2], "b", 1) == 1, "initialize memfds");
+    stream_rights(fds[0], true, batch, 3);
+    for (unsigned i = 0; i < 3; ++i)
+        require(!close(batch[i]), "close sent descriptor");
+    // 独立した 2 組の socketpair を、片端ずつ別々のメッセージで渡す。
+    int first[2], second[2];
+    require(!socketpair(AF_UNIX, SOCK_STREAM, 0, first)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, second), "create split pairs");
+    for (unsigned side = 0; side < 2; ++side) {
+        int ends[] = {first[side], second[side]};
+        stream_rights(fds[0], true, ends, 2);
+        require(!close(ends[0]) && !close(ends[1]), "close original endpoints");
+    }
     int alias = dup(fds[0]);
     require(alias >= 0 && !close(fds[0]) && dup2(alias, fds[0]) == fds[0]
             && !close(alias), "reuse borrowed number");
@@ -258,6 +296,10 @@ static void receive_array(int fd, struct binder_transaction_data request, struct
     require(fcntl(fds[0], F_GETFD) == 0 && !close(fds[0]), "replacement survived");
     int ok = 1;
     call(fd, BC_REPLY, 0, 0, 0, &ok, sizeof(ok), NULL, 0, NULL, notices);
+    int returned;
+    stream_rights(nested[0], false, &returned, 1);
+    require(!close(returned) && !close(nested[0]), "receive FD over nested stream");
+    puts("PASS: Binder stream multi-part SCM_RIGHTS.");
     puts("PASS: Binder borrowed FD lifetime and reuse.");
 }
 

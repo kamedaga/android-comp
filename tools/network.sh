@@ -48,13 +48,6 @@ printf '%s  %s\n' b6ee8a30b211839636645f788685e14b5d34dcfda498084d6614ea39db74a6
 cmp -s "$tmp/netd.inc" "$dir/netd.inc" || cp "$tmp/netd.inc" "$dir/netd.inc"
 rm -f "$tmp/clatd.o" "$tmp/netd.o" "$tmp/netd.inc"
 rmdir "$tmp"
-# 通常のlwIPとオブジェクトを共有しない。ここではNICを渡さずloopbackだけを使う。
-lwip=$src/pkg/lwip/lib
-mkdir -p "$dir/lwip/lib"
-for file in Makefile contrib l4libinit.cc lwipopts.h lwipinet.h lwippools.h lwipsockets.h; do
-    ln -sfn "$lwip/$file" "$dir/lwip/lib/$file"
-done
-make -C "$dir/lwip/lib" "${args[@]}" TARGET=libandroid-lwip.a LINK_INCR=libandroid-lwip.a \
-    PC_FILENAME=android-lwip 'DEFINES=-DLWIP_L4=1 -D_DEFAULT_SOURCE -DLWIP_NETIF_LOOPBACK=1'
-make -C "$port" "${args[@]}" "NETD_DIR=$dir"
+bash tools/netstack.sh
+make -C "$port" "${args[@]}" "NETD_DIR=$dir" "STACK=$dir/libandroid_netstack.a"
 cp "$out/bin/amd64_gen/l4f/"{android-network,android-net-client} build/

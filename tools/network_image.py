@@ -41,9 +41,9 @@ def apex(system, name, suffix):
     return target
 
 
-def package(target, programs, images, shared):
+def package(target, programs, images, shared, dlopen=()):
     # 実行ファイルと共有の bionic ライブラリは ROM、残りの DT_NEEDED は Task ごとの tar。
-    pending = list(programs)
+    pending = [*programs, *dlopen]
     seen = set(shared)
     with tarfile.open(target, "w", format=tarfile.USTAR_FORMAT) as archive:
         while pending:
@@ -115,7 +115,8 @@ def prepare(image, dest, system):
         put(tether, name)
     libs = [(system, "/system/lib64/"), (resolv, "/lib64/"), (tether, "/lib64/"),
             (stats, "/lib64/"), (crypto, "/lib64/")]
-    package(dest / "netd.tar", ["netd", "iptables"], libs, shared)
+    package(dest / "netd.tar", ["netd", "iptables"], libs, shared,
+            dlopen=("libcom.android.tethering.dns_helper.so",))
     package(dest / "netbpfload.tar", ["netbpfload", "bpfloader"], libs, shared)
     names = map_names([dest / "netd.o", dest / "clatd.o"])
     (dest / "netd.maps").write_text("\n".join(names) + "\n")

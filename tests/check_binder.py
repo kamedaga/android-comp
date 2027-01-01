@@ -24,6 +24,7 @@ try:
                     "Binder reply before read", "Binder death during RPC",
                     "Binder death notification and polling",
                     "Binder fd and shared memory transfer",
+                    "Binder stream multi-part SCM_RIGHTS",
                     "Binder borrowed FD lifetime and reuse",
                     "Binder nodes transferred to third Task"):
         require(f"PASS: {feature}." in output, f"Missing test {feature}")

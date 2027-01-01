@@ -7,6 +7,7 @@ roottask moe rom/netd.cfg
 module l4re
 module ned
 module netd.cfg
+module capcomp-memory
 module android-launcher
 module netd.lua
 module android-network
@@ -24,9 +25,15 @@ module cgroup-linux
 
 entry capcomp_android_network
 roottask moe rom/netd.cfg android
+module io
+module ns.io
+module route-linux
+module external-linux
+module echo.port
 module l4re
 module ned
 module netd.cfg
+module capcomp-memory
 module android-launcher
 module netd.lua
 module android-network.lua

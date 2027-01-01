@@ -92,11 +92,12 @@ int32_t metadata(buffer_handle_t h, int64_t type, void *dest, size_t capacity)
     case 8: case 11: number(0); break;
     case 9: number(img.usage); break;
     case 10: number(img.bytes()); break;
-    case 15: { // PLANE_LAYOUTS。RGBAの各成分は1バイト、行末の余白なし。
+    case 15: { // PLANE_LAYOUTS。RGBXの末尾8ビットは成分に含めない。
       number(1);
-      number(4);
+      int count = img.format == Layout::Rgbx8888 ? 3 : 4;
+      number(count);
       constexpr int64_t channels[] = {1<<10, 1<<11, 1<<12, 1<<30};
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < count; ++i) {
         name("android.hardware.graphics.common.PlaneLayoutComponentType");
         number(channels[i]);
         number(i*8);

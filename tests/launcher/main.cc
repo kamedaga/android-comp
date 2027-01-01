@@ -1,4 +1,5 @@
 #include "../../include/credentials.h"
+#include "../../include/app_storage.h"
 #include <l4/re/util/object_registry>
 #include <l4/re/env>
 #include <l4/re/util/unique_cap>
@@ -98,11 +99,11 @@ struct Spawn_server : L4::Epiface_t<Spawn_server, Spawner> {
         reply = {};
         auto install = [&](char const *source, char const *name, L4_cap_fpage_rights access) {
             auto &cap = reply.caps[reply.count];
-            cap.slot = Spawn_reply::slot_for(name, reply.count);
+            auto slot = Spawn_reply::slot_for(name, reply.count);
             std::strcpy(cap.name, name);
             ++reply.count;
             return l4_error(task->map(env->task(), env->get_cap<void>(source).fpage(access),
-                                      L4::Cap<void>(cap.slot).snd_base()));
+                                      L4::Cap<void>(slot).snd_base()));
         };
         if (install("app_launcher", "launcher", L4_CAP_FPAGE_RS) < 0
             || install("app_memory", "linux_memory", L4_CAP_FPAGE_RS) < 0
@@ -112,6 +113,20 @@ struct Spawn_server : L4::Epiface_t<Spawn_server, Spawner> {
             || install("android_log", "android_log", L4_CAP_FPAGE_R) < 0
             || install("linux_binder", "linux_binder", L4_CAP_FPAGE_RS) < 0)
             return -L4_EIO;
+        auto factory = env->get_cap<Storage::Factory>("f2fs");
+        if (factory.is_valid()) {
+            auto scope = app_scope(10001, 10002, pid, "test.client");
+            auto channel = L4Re::Util::make_unique_cap<Storage::Channel>();
+            Snd_fpage item;
+            if (!channel.is_valid() ||
+                factory->restrict_to(scope, L4::Ipc::Small_buf(channel.get().cap()), item) < 0 ||
+                !item.cap_received()) return -L4_EIO;
+            auto &cap = reply.caps[reply.count];
+            std::strcpy(cap.name, "app_storage");
+            auto slot = Spawn_reply::slot_for(cap.name, reply.count++);
+            if (l4_error(task->map(env->task(), channel.get().fpage(L4_CAP_FPAGE_RS),
+                                  L4::Cap<void>(slot).snd_base())) < 0) return -L4_EIO;
+        }
         static unsigned next_owner = 88;
         app.pid = pid;
         reply.owner = app.owner = next_owner++;

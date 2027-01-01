@@ -241,8 +241,9 @@ def libraries():
     pending.add("libandroid_servers.so")
     # ユーザーのロック解除時にAppSearchがSystem.loadLibraryで読み込む。
     pending.add("libicing.so")
-    # WebView の APK 内の libwebviewchromium.so が直接参照する公開 NDK ライブラリ。
-    pending.update({"libaaudio.so", "libmediandk.so"})
+    # APK の JNI ライブラリが直接参照する公開 NDK ライブラリ。
+    pending.update({"libaaudio.so", "libmediandk.so", "libOpenSLES.so", "libEGL.so",
+                    "libGLESv1_CM.so", "libGLESv2.so", "libnativewindow.so"})
     # アプリのDEX読込みを通知されると、ArtJniが初めてlibartserviceを開く。
     pending.update({"libartservice.so", "libservice-wifi-jni.so", "libalarm_jni.so", "libservice-connectivity.so",
                     "libandroid_net_connectivity_com_android_net_module_util_jni.so"})
@@ -353,15 +354,27 @@ with tarfile.open(work / "framework.tar", "w", format=tarfile.USTAR_FORMAT) as a
     for name in ("keylayout/Generic.kl", "keychars/Generic.kcm", "keychars/Virtual.kcm"):
         path = "system/usr/" + name
         add_bytes(archive, path, debugfs(system, "cat /" + path))
+    # TLS の信頼ストアも OS と同じ Conscrypt APEX から配布する。
+    for name in regular_names(cache / "conscrypt.img", "/cacerts"):
+        add_compressed(archive, "apex/com.android.conscrypt/cacerts/" + name,
+                       debugfs(cache / "conscrypt.img", "cat /cacerts/" + name))
     # 対象SDKに応じたmanifestの検査条件は、配布版のCompatConfigから読み込ませる。
-    for name in regular_names(system, "/system/etc/compatconfig"):
-        if name.endswith(".xml"):
-            path = "system/etc/compatconfig/" + name
-            add_compressed(archive, path, debugfs(system, "cat /" + path))
+    # APEX 側の定義を省くと、未定義の互換変更まで有効と判定される。
+    # 例として Android 16 の RESTRICT_LOCAL_NETWORK は Tethering が定義する。
+    configs = [(system, "system", "/system/etc/compatconfig")]
+    configs.extend((cache / (module + ".img"), "apex/com.android." + module,
+                    "/etc/compatconfig") for module in apex_apps)
+    for image, root, directory in configs:
+        for name in regular_names(image, directory):
+            if name.endswith(".xml"):
+                add_compressed(archive, f"{root}/etc/compatconfig/{name}",
+                               debugfs(image, f"cat {directory}/{name}"))
     # SDKの初期設定アプリが使うWifiServiceは、vendorの機能宣言を見て起動する。
     path = "etc/permissions/android.hardware.wifi.xml"
     add_compressed(archive, "vendor/" + path, debugfs(cache / "vendor.ext4", "cat /" + path))
     # ranchu の仮想背面カメラを PackageManager からも検出できるようにする。
+    add_bytes(archive, "vendor/etc/permissions/android.hardware.ethernet.xml",
+              b'<permissions><feature name="android.hardware.ethernet" /></permissions>\n')
     add_bytes(archive, "vendor/etc/permissions/android.hardware.camera.xml",
               b'<permissions><feature name="android.hardware.camera" />'
               b'<feature name="android.hardware.camera.any" /></permissions>\n')
@@ -386,6 +399,8 @@ with tarfile.open(work / "framework.tar", "w", format=tarfile.USTAR_FORMAT) as a
                  "app/Stk/Stk.apk",
                  "etc/llndk.libraries.txt",
                  "etc/permissions/platform.xml",
+                 "priv-app/NetworkStack/NetworkStack.apk",
+                 "etc/permissions/com.android.networkstack.xml",
                  "framework/android.hidl.base-V1.0-java.jar", "framework/android.hidl.manager-V1.0-java.jar",
                  "framework/android.test.mock.jar", "framework/android.test.runner.jar",
                  "priv-app/CalendarProvider/CalendarProvider.apk",
@@ -404,7 +419,7 @@ with tarfile.open(work / "framework.tar", "w", format=tarfile.USTAR_FORMAT) as a
                  "priv-app/SettingsProvider/SettingsProvider.apk", "etc/selinux/plat_mac_permissions.xml"):
         add_compressed(archive, "system/" + path, debugfs(system, "cat /system/" + path))
     # APEX内のディレクトリ名のビルド番号は配布版ごとに異なる。
-    for module, (root, app) in apex_apps.items():
+    for module, (root, app) in [*apex_apps.items(), ("tethering", ("priv-app", "TetheringNext"))]:
         image = cache / (module + ".img")
         rows = debugfs(image, f"ls -p /{root}").decode().splitlines()
         directory = next(row.split("/")[5] for row in rows
@@ -436,6 +451,10 @@ for module in ("power", "thermal"):
     root = "/apex/com.android.hardware." + module
     layout = f"dir.{module} = {root}/bin\n" + layout
     layout += f"[{module}]\nnamespace.default.search.paths = {root}/lib64:/system/lib64:/apex/com.android.runtime/lib64/bionic\n"
+for name in ("artd", "art_exec", "dex2oat64", "profman"):
+    extract(cache / "art.capex.img", "/bin/" + name)
+layout = "dir.art = /apex/com.android.art/bin\n" + layout
+layout += "[art]\nnamespace.default.search.paths = /system/lib64:/apex/com.android.runtime/lib64/bionic\n"
 config.write_text(layout)
 
 # Build.VERSIONはイメージ固有。VM用のヒープ上限はこの試験のメモリ枠に合わせる。

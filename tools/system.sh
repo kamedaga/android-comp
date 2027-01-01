@@ -134,6 +134,9 @@ RULES
     debugfs -R 'cat /build.prop' "$cache/vendor.ext4" 2>/dev/null |
         grep -E '^(ro\.vendor\.build\.security_patch|ro\.product\.first_api_level)=' >>"$work_dir/build.prop"
     printf 'u:r:vold:s0' >"$work_dir/sm-vold"
+    printf 'u:r:artd:s0' >"$work_dir/sm-artd"
+    printf 'u:r:shell:s0' >"$work_dir/sm-shell"
+    extract_files "$cache/system.ext4" /system/bin/cmd
     printf 'u:r:installd:s0' >"$work_dir/sm-installd"
     awk 'function provide(domain) {
         print "u:r:" domain ":s0", $2, "1 3"
@@ -144,6 +147,8 @@ RULES
     $1 == "vold" {provide("vold")}
     $1 == "android.system.vold.IVold/default" {print "u:r:vold:s0", $2, "1 2"}
     $1 == "installd" {provide("installd")}
+    $1 == "artd" {provide("artd")}
+    $1 == "package" {print "u:r:shell:s0", $2, "1 2"}
     $1 == "android.hardware.camera.provider.ICameraProvider/internal/1" {
         print "u:r:hal_camera_default:s0", $2, "1 3"
     }
@@ -180,6 +185,7 @@ RULES
     grep -q '^user=_app isPrivApp=true domain=priv_app ' "$work_dir/plat_seapp_contexts"
     printf 'u:r:platform_app:s0' >"$work_dir/sm-platform"
     printf 'u:r:priv_app:s0' >"$work_dir/sm-priv"
+    grep -q '^user=network_stack seinfo=network_stack domain=network_stack ' "$work_dir/plat_seapp_contexts"
     grep -Fxq '(allow system_server system_server_service (service_manager (add find)))' "$work_dir/plat_sepolicy.cil"
     grep -Fxq '(allow untrusted_app_all app_api_service (service_manager (find)))' "$work_dir/plat_sepolicy.cil"
     awk 'NR == FNR {
@@ -190,11 +196,18 @@ RULES
                 if (length($i)) api[$2, "u:object_r:" $i ":s0"] = 1
             }
         }
+        if ($0 == "(allow netd netd_listener_service (service_manager (find)))")
+            print "u:r:netd:s0 u:object_r:netd_listener_service:s0 1 2"
         # 隔離プロセスは isolated_app / isolated_app_all の明示的な検索先に限定。
         if ($1 == "(allow" && ($2 == "isolated_app" || $2 == "isolated_app_all") &&
             $4 == "(service_manager" && $5 == "(find)))" && NF == 5)
             print "u:r:isolated_app:s0 u:object_r:" $3 ":s0 1 2"
-        if ($1 == "(allow" && ($2 == "platform_app" || $2 == "priv_app") &&
+        if ($1 == "(allow" && ($2 == "untrusted_app" || $2 == "untrusted_app_all") &&
+            $4 == "(service_manager" && $5 == "(find)))" && NF == 5) {
+            domains["untrusted_app"] = 1
+            clients["untrusted_app", $3] = 1
+        }
+        if ($1 == "(allow" && ($2 == "platform_app" || $2 == "priv_app" || $2 == "network_stack") &&
             $4 == "(service_manager" && $5 == "(find)))" && NF == 5) {
             domains[$2] = 1
             clients[$2, $3] = 1
@@ -297,6 +310,7 @@ extract_apex i18n.apex /etc/icu/icudt76l.dat /javalib/core-icu4j.jar
 extract_apex art.capex
 python3 "$project_dir/tools/android-framework.py" "$work_dir" "$image"
 printf '%s\n' libjnigraphics.so libcompiler_rt.so libandroid.so libstdc++.so \
+    libOpenSLES.so libEGL.so libGLESv1_CM.so libGLESv2.so libnativewindow.so \
     libaaudio.so libmediandk.so libwebviewchromium_plat_support.so >>"$work_dir/public.libraries.txt"
 extract_files "$cache/system.ext4" /system/etc/preloaded-classes /system/framework/framework-res.apk
     # system_server起動時に公開するBinderサービスを明示する。
@@ -328,4 +342,14 @@ extract_files "$cache/system.ext4" /system/etc/preloaded-classes /system/framewo
 display_services
 printf 'u:r:untrusted_app:s0' >"$work_dir/sm-app"
 printf 'u:r:zygote:s0' >"$work_dir/sm-zygote"
+# Zygote と artd の双方に、事前生成時と同じ Boot image と GC を指定する。
+cp "$work_dir/build.prop" "$work_dir/art-build.prop"
+cat >>"$work_dir/art-build.prop" <<'PROPS'
+ro.zygote=zygote64
+dalvik.vm.boot-image=/system/framework/boot.art
+dalvik.vm.usejitprofiles=true
+dalvik.vm.dex2oat64.enabled=true
+dalvik.vm.dex2oat-threads=2
+dalvik.vm.dex2oat-flags=--runtime-arg -Xgc:CC --runtime-arg -Xnorelocate
+PROPS
 echo "$key" >"$work_dir/.source"

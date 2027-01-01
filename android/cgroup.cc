@@ -1,4 +1,5 @@
 #include "cgroup.h"
+#include "launch.h"
 #include "task_profiles.h"
 #include "../include/credentials.h"
 #include <l4/re/env>
@@ -112,7 +113,14 @@ long change_cgroup(std::string const &name, bool remove)
 
 struct Cgroup_file final : File_ops {
     std::string name;
-    explicit Cgroup_file(std::string const &path) : name(path) {}
+    bool directory;
+    Cgroup_file(std::string const &path, bool dir) : name(path), directory(dir) {}
+    long fork_cap(unsigned, File_cap &cap) const override
+    {
+        if (!directory) return -EOPNOTSUPP;
+        cap = {unsigned(android_setup().index), L4_INVALID_CAP, L4_CAP_FPAGE_R};
+        return 0;
+    }
     long mode() const override { return cgroup_mode(name); }
     unsigned fs_type() const override { return 0x63677270; }
     long read(Thread_state &thread, Registers const &r) override
@@ -124,6 +132,11 @@ struct Cgroup_file final : File_ops {
         return write_cgroup(thread, *thread.files->get(r.rdi), r);
     }
 };
+
+std::shared_ptr<File_ops> restore_cgroup_directory(std::string const &name)
+{
+    return cgroup_path(name) ? std::make_shared<Cgroup_file>(name, true) : nullptr;
+}
 
 long open_cgroup(Thread_state &thread, std::string const &name, unsigned flags)
 {
@@ -137,7 +150,7 @@ long open_cgroup(Thread_state &thread, std::string const &name, unsigned flags)
         return -EACCES;
     auto object = std::make_shared<File_object>();
     object->path = name;
-    object->ops = std::make_shared<Cgroup_file>(name);
+    object->ops = std::make_shared<Cgroup_file>(name, node.control.empty());
     object->inode = std::hash<std::string>{}(name);
     if (node.control.empty()) {
         if (!(flags & Linux_o_path) && (flags & 3))

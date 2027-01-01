@@ -28,7 +28,8 @@ int allocate_gpu(Layout const &image)
   if (dev < 0) return -1;
   drm_virtgpu_resource_create bo{};
   bo.target = 2; // PIPE_TEXTURE_2D
-  bo.format = VIRGL_FORMAT_R8G8B8A8_UNORM;
+  bo.format = image.format == Layout::Rgbx8888 ? VIRGL_FORMAT_R8G8B8X8_UNORM
+                                               : VIRGL_FORMAT_R8G8B8A8_UNORM;
   bo.bind = VIRGL_BIND_SCANOUT | VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW;
   bo.width = image.width;
   bo.height = image.height;
@@ -50,7 +51,7 @@ int32_t read_int(const AParcel *in)
   return AParcel_readInt32(in, &v) == STATUS_OK ? v : -1;
 }
 
-// Android 16の安定版IAllocator V2。1回の要求で1枚のRGBAバッファを返す。
+// Android 16の安定版IAllocator V2。1回の要求で1枚のバッファを返す。
 binder_status_t allocate(AIBinder *, transaction_code_t code, const AParcel *in, AParcel *out)
 {
   enum : transaction_code_t { Allocate2 = 2, IsSupported = 3, MapperSuffix = 4, Version = 16777215 };

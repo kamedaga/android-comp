@@ -13,6 +13,8 @@ end
 local binder_memory
 function policy.guest(mib, modules)
   local caps = {comp_module = files.rom("linux-comp.so"), linux_memory = policy.memory(mib)}
+  if L4.Env.rtc then caps.rtc = L4.Env.rtc:m("r") end
+  if L4.pool_account then caps.linux_pool = L4.pool_account(caps.linux_memory) end
   for i, name in ipairs(modules or {"android"}) do
     if name == "binder" then
       binder_memory = binder_memory or policy.memory(64)
@@ -21,6 +23,13 @@ function policy.guest(mib, modules)
     caps["comp_module" .. (i + 1)] = files.rom(name .. "-comp.so")
   end
   return caps
+end
+
+-- 実ページを供給する linux_memory と、匿名写像の予約を別々に管理する。
+function policy.enable_commit(caps, owner, mib)
+  local endpoint = loader:new_channel()
+  L4.enable_commit(owner, endpoint, policy.memory(mib))
+  caps.linux_commit = endpoint:m("rs")
 end
 
 function policy.allow_fork(caps, mib)
@@ -41,6 +50,7 @@ local function shared(caps)
     linux_binder = caps.linux_binder and caps.linux_binder:m("rs"),
     linux_hwbinder = caps.linux_hwbinder and caps.linux_hwbinder:m("rs"),
     android_log = caps.android_log and caps.android_log:m("r"),
+    rtc = caps.rtc and caps.rtc:m("r"),
     linux_archive = caps.linux_archive and caps.linux_archive:m("r"),
     gpu_open = caps.gpu_open and caps.gpu_open:m("r"),
   }
@@ -52,6 +62,7 @@ function policy.fixed_child(caps, owner, kernel_mib, uid)
   local factory = L4.Env.factory:create(L4.Proto.Factory, kernel_mib * MiB)
   local grants = shared(caps)
   grants.linux_memory = caps.linux_memory:m("rs")
+  if caps.linux_commit then grants.linux_commit = caps.linux_commit:m("rs") end
   if caps.linux_files then grants.linux_files = caps.linux_files:m("r") end
   if caps.linux_tmp then grants.linux_tmp = caps.linux_tmp:m("rw") end
   if caps.prop_changed then grants.prop_changed = caps.prop_changed:m("rs") end
@@ -70,6 +81,10 @@ function policy.zygote(caps, owner, kernel_mib, system, apps)
   -- publish cross-process scheduling requests.
   local profiles = L4.Env.user_factory:create(L4.Proto.Dataspace, 896 * 1024)
   local writer = shared(caps)
+  if caps.network then writer.network = caps.network:m("r") end
+  if caps.net_sockets then writer.net_sockets = caps.net_sockets:m("rs") end
+  if caps.f2fs then writer.f2fs = caps.f2fs:m("rs") end
+  if system.boot_complete then writer.boot_complete = system.boot_complete:m("r") end
   writer.profile_writer = profiles:m("rw")
   local webview = loader:create_namespace({})
   local renderer, web_issuer = loader:new_channel(), loader:new_channel()
@@ -97,6 +112,12 @@ function policy.zygote(caps, owner, kernel_mib, system, apps)
   child.linux_sockets = webview:m("rws")
   child.profile_reader = profiles:m("r")
   L4.add_app(owner, 1053, "u:r:webview_zygote:s0", system.mib * MiB, apps[1].files, nil, child)
+  -- Isolated WebView renderers do not receive network or resolver access.
+  if caps.network then reader.network = caps.network:m("r") end
+  if caps.net_sockets then reader.net_sockets = caps.net_sockets:m("rs") end
+  if caps.network then
+    L4.add_app(owner, 1073, "u:r:network_stack:s0", system.mib * MiB, apps[1].files, nil, reader)
+  end
   for _, app in ipairs(apps) do
     L4.add_app(owner, app.uid, app.context, app.mib * MiB, app.files, nil, reader)
   end

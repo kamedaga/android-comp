@@ -115,6 +115,8 @@ void remove_principal(unsigned owner)
             Ned::server.registry()->unregister_obj(&server->issuer);
         Ned::server.registry()->unregister_obj(server);
     }
+    if (it->second->commit)
+        Ned::foreign_server->registry()->unregister_obj(it->second->commit.get());
     Ned::foreign_server->registry()->unregister_obj(it->second.get());
     std::lock_guard<std::mutex> guard(registry_lock);
     // どちらが終了してもgate自体を削除する。PIDを再利用してもownerは再利用しない。

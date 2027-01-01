@@ -79,7 +79,7 @@ bool ensure_channel_ring_ds(Binder_device &device, Client_channel &ch,
 bool ensure_channel_bound_node(Binder_device &device, Client_channel &ch, Gate &target,
                                uint32_t handle, uint64_t ref_gen, uint32_t &out_slot);
 bool ensure_channel_bound_object(Binder_device &device, Client_channel &ch, Gate &target,
-                                 uint32_t handle, Binder_node const &node, uint32_t &out_slot);
+                                 uint32_t handle, Binder_node &node, uint32_t &out_slot);
 bool ensure_channel_bound_fd(Thread_state &thread, Binder_device &device, Client_channel &ch,
                              Gate &target, uint32_t handle, std::shared_ptr<File_description> const &file,
                              uint32_t &out_slot, uint32_t &out_gen);

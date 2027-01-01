@@ -148,6 +148,7 @@ static Fast_sync_status handle_fast_sync_words(Process_state &process, Fd_table 
     }
 
     std::array<unsigned, Max_fast_meta> descriptors{};
+    Files_guard descriptors_guard(fd_count != 0);
     if (fd_count && !table.find_free_fds(descriptors.data(), fd_count))
         return Fast_sync_status::Failed;
 
@@ -386,8 +387,7 @@ static bool process_direct_request_msg(Thread_state &thread, Binder_device &devi
     }
     if (lbl == state.label && proto == Fast_sync_protocol) {
         check_unwanted_caps();
-        auto current = thread.files->get(fd);
-        bool fd_ok = current && current->object->ops.get() == &device && !thread.process->exited;
+        bool fd_ok = thread.files->refers_to(fd, &device) && !thread.process->exited;
         Request req;
         Server_channel *ch = nullptr;
         auto st = (fd_ok && state.direct_wait())
@@ -545,6 +545,7 @@ static long prepare_sync_frame(Thread_state &thread, Binder_device &device, Clie
             } else {
                 if (orig_objs[i].pointer > UINT32_MAX)
                     return 0;
+                Files_guard files;
                 auto file = thread.files->share(uint32_t(orig_objs[i].pointer));
                 if (!file)
                     return -EBADF;
@@ -638,7 +639,7 @@ long try_fast_sync(Thread_state &thread, Binder_device &device, Looper &state,
     Call call{};
     call.fast = true;
     static uint64_t next_call_seq = 1;
-    call.seq = next_call_seq++;
+    call.seq = __atomic_fetch_add(&next_call_seq, 1, __ATOMIC_RELAXED);
     call.label = ch->reply_label;
     call.depth = 0;
     call.accepts_fds = (transaction.flags & Accept_fds) != 0;

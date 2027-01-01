@@ -14,5 +14,5 @@ int launcher_option(int argc, char **argv, bool &verbose);
 void configure_launcher(Thread_state &, Environment *);
 long android_clone(Thread_state &, Registers &);
 long android_set_ids(Thread_state &, Registers &);
-void init_app_dirs(Fs_context &, std::string const &package, unsigned uid);
+void init_app_dirs(Fs_context &, std::string const &package, unsigned uid, unsigned gid);
 }

@@ -125,9 +125,11 @@ struct Binder_batch {
 };
 
 struct Binder_device : File_ops {
+    std::mutex mutex;
+    std::mutex *event_mutex() override { return &mutex; }
     ~Binder_device() override { Binder::close_server_channels(*this); }
-    long ioctl(Thread_state &, Registers const &) override;
-    long map(Thread_state &, uintptr_t, size_t, unsigned, bool, uint64_t) override;
+    long ioctl(Thread_state &, File_description &, Registers const &) override;
+    long map(Thread_state &, Map_request) override;
     Readiness_source *source() override { return &readiness; }
     unsigned events() override;
 
@@ -254,6 +256,7 @@ struct Binder_device : File_ops {
         size_t offset = base - address;
         if (!buffer || offset + total > buffer->size)
             return false;
+        Guest_access guard(space);
         auto mapping = std::lower_bound(space.mappings.spans.begin(), space.mappings.spans.end(), address,
             [](auto const &span, uintptr_t key) { return span.address < key; });
         if (mapping == space.mappings.spans.end() || mapping->address != address

@@ -8,6 +8,7 @@ local rom, ns = launch.files.rom, launch.files.namespace
 local maps = {}
 for name in io.lines("rom/netd.maps") do maps[#maps + 1] = name end
 local service = {launcher = policy.principal(1051, 80, "u:r:netd:s0"), network = network:m("rwsc")}
+if L4.Env.net_bus then service.vbus = L4.Env.net_bus end
 local registry = loader:new_channel()
 service.pins = registry:m("rwsc")
 local pins, definitions, stats, clat = {}, {}, {}, {}
@@ -31,7 +32,7 @@ for i, name in ipairs(maps) do
   else
     pins["map_netd_" .. name] = gate:m("rw")
   end
-  if android and connectivity[name] then
+  if (android and connectivity[name]) or name == "app_uid_stats_map" then
     stats["map_netd_" .. name] = gate:m("rw")
   end
 end
@@ -58,7 +59,7 @@ local function start(name, pid)
       caps.linux_binder = android.binder:m("rs")
       caps.prop_changed = android.changed:m("rs")
     end
-    caps.linux_sockets = loader:create_namespace({}):m("rws")
+    caps.linux_sockets = (shared and android.sockets or loader:create_namespace({})):m("rws")
     caps.xtables = L4.Env.user_factory:create(L4.Proto.Dataspace, 1024 * 1024):m("rw")
     caps.linux_tmp = L4.Env.user_factory:create(L4.Proto.Dataspace, 4096 + 8 * 65536):m("rw")
     caps.pins = registry:m("r")
@@ -66,9 +67,13 @@ local function start(name, pid)
     policy.allow_fork(caps, 64)
   end
   local dir = name == "netbpfload" and "/apex/com.android.tethering/bin/" or "/system/bin/"
-  local args = {"--guest-path", dir .. name, "--env", "ANDROID_FILE__dev_kmsg=2", "--env", "ANDROID_ROOT=/system"}
-  if android then table.insert(args, "--quiet-startup") end
-  if name == "netd" then table.insert(args, "--netd-sockets") end
+  local args = {"--guest-path", dir .. name, "--env", "ANDROID_ROOT=/system"}
+  if android then table.insert(args, android.log) end
+  if name == "netd" then
+    table.insert(args, "--netd-sockets")
+  else
+    table.insert(args, "--kmsg")
+  end
   return launch.service(owner, name, caps, args, nil, log, function(status)
     print("network: " .. name .. " exited with " .. tostring(status))
   end, {scheduler = scheduler and scheduler:m("rs")})

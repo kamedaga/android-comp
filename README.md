@@ -1,106 +1,116 @@
-# android-comp
+android-comp
+=============
+android-comp は、L4Re 上で Android 16 を動作させるための互換モジュールとデバイスドライバ群である。
+Android SDK の x86-64 向けシステムイメージに含まれるバイナリを使用し、Linux カーネルなしで Android を起動する。
 
-[capcomp](https://github.com/kamedaga/capcomp) 上で Android 16 (x86-64) の配布版バイナリを動作させるための互換モジュールおよびドライバ群である。
-L4Re 上で Linux カーネルに依存せず、Android 固有の実行環境・Binder・プロセス起動・ネットワークを構成する。
+FiascoDroid
+=============
+FiascoDroid では、Android フレームワークやアプリを個別に移植せず、Linux カーネルが担う処理を各プロセス内の互換層と独立した L4Re サービスに分けて実装する。
 
-## 構成
+* [capcomp](https://github.com/kamedaga/capcomp/tree/main) は、Linux 向けの実行ファイルを L4Re 上で動作させるためのバイナリ互換層である。
+* android-comp は、capcomp を拡張し、Android のシステムサービスを起動する。Binder によるプロセス間通信や画面描画、入力処理も本リポジトリで実装する。
+* [portable-f2fs](https://github.com/kamedaga/portable-f2fs/tree/main) は、Fuchsia の F2FS 実装をベースにしたファイルシステムライブラリである。FiascoDroid では Android の `/data` 領域の永続化に使用する。
 
-| コンポーネント | 役割 |
-|---|---|
-| `android-comp.so` | 制御ソケット、ログ、プロパティ、VFS / マウント、Zygote 通信、ネットワーク関連 syscall の拡張モジュール |
-| [`binder-comp.so`](binder/README.md) | `/dev/binder`・`/dev/hwbinder`、トランザクションおよび FD 転送の拡張モジュール |
-| `android-launcher` | 起動設定の実行、資格情報の発行、子 Task の生成・回収、Capability の配布 |
-| [`scheduler-proxy`](capcomp/scheduler/README.md) | L4Re の Scheduler を中継し、スレッドの初期配置と動的負荷分散を行う独立 Task |
-| `android-network` | lwIP と uBPF を用いた独立 Task ベースのネットワークサービス |
-| `android-gpu`・`android-input` | `drivers/` にあるネイティブ Task。VirtIO GPU、タブレット、キーボードを制御 |
-| `gralloc`・`mapper.virtio.so` | `drivers/gralloc/` にある Android 向けグラフィックスアロケータと Mapper |
-| `capcomp` (submodule) | 静的ローダー `capcomp-runtime` および Linux 互換層 `linux-comp.so` |
+動作実績
+=============
+QEMU/KVM 上で Android 16 の起動から Launcher3 によるホーム画面の表示までを確認した。
+設定、カレンダー、時計、ファイルなどの標準アプリについても、起動と画面表示を確認した。
 
-Task ごとに `linux-comp.so`・`android-comp.so`・`binder-comp.so` の組み合わせを起動設定で選択できる。
+ビルドと実行
+=============
+事前準備
+-------------
+* x86-64 Linux、KVM、GTK・OpenGL・VirGL 対応の QEMU を使用する。
+* Android SDK の `system-images;android-36;default;x86_64`（rev.2）と `ndk;29.0.14206865` を用意する。
+* capcomp をサブモジュールとして取得し、portable-f2fs を android-comp と同じ階層に配置する。
+> $ git clone --recurse-submodules https://github.com/kamedaga/android-comp.git
+>
+> $ git clone https://github.com/kamedaga/portable-f2fs.git
+>
+> $ cd android-comp
 
-## ビルドと実行
+Android 16 の起動
+-------------
+* L4Re のビルド
+> $ make -C capcomp l4re-build
 
-```sh
-git clone --recurse-submodules https://github.com/kamedaga/android-comp.git
-cd android-comp
-make -C capcomp l4re-build
-make
-make check
-```
+* Android SDK のパスを指定し、FiascoDroid をビルドして起動
+> $ export ANDROID_HOME="$HOME/Android/Sdk"
+>
+> $ make run
 
-| コマンド | 内容 |
-|---|---|
-| `make` | `android-launcher`、`capcomp-runtime`、`linux-comp.so`、`android-comp.so`、`binder-comp.so` を `build/` に生成 |
-| `make launcher` | `android-launcher` 単体をビルド |
-| `make check` | Binder・Android・Launcher の試験を実行（Android SDK 不要） |
-| `make network` | `android-network` をビルド（Android 16 x86-64 SDK イメージが必要） |
-| `make check-network` | `netd` および `android_network` のネットワーク試験を実行 |
+通常起動では `$L4RE_LAB_DIR/build/rcu-ipi/kernel/fiasco`（`CONFIG_RCU_IPI=y`）を優先する。
+未ビルドで `patches/rcu-ipi-26.09.0/build.sh` がある場合は初回にビルドする。
+改変版もビルドスクリプトもない環境では、警告を表示して標準版を使用する。
+`L4RE_LAB_DIR` の既定値は `capcomp/l4re`。別のカーネルを使う場合は `FIASCO_DIR` に `fiasco` のあるディレクトリを指定する。
 
-- ホストの依存パッケージは [capcomp のビルド手順](https://github.com/kamedaga/capcomp#ビルドと実行) を参照。試験には `linux/android/binder.h` と `musl-gcc` が必要（`make -C capcomp musl` で導入可）。
-- 構築済みの L4Re 環境は `L4RE_LAB_DIR`、別の `capcomp` 作業ツリーは `CAPCOMP_DIR`、QEMU のソフトウェア実行は `L4RE_ACCEL=tcg` で指定する。
-- `make network` / `make check-network` は Android SDK の `system-images;android-36;default;x86_64`（rev.2）を使用する（`ANDROID_SYSTEM_IMAGE` または展開済みディレクトリの `ANDROID_NETWORK_DIR` で指定可、`debugfs`・`xxd` が必要）。
+* 標準版で起動
+> $ FIASCO_DIR="${L4RE_LAB_DIR:-$PWD/capcomp/l4re}/build/fiasco-amd64" make run
 
-## Android 16 を起動する
+ネットワーク用の Rust 1.97.1 と rust-src は、初回ビルド時に L4Re のビルドディレクトリへ取得する。
+標準ライブラリの L4Re 対応はその作業コピーに適用する。KVM では RDRAND 対応の CPU を使用する。
 
-上記の L4Re 環境に加え、Android SDK の `system-images;android-36;default;x86_64`（rev.2）と `ndk;29.0.14206865` を用意する。ホストでは KVM、GTK・OpenGL・VirGL 対応の QEMU、`debugfs`、`xxd`、`unzip`、`xz`、`pkg-config`、Ninja、Python の venv と pip を使用する。
+初回起動時に f2fs-tools を使用して `build/userdata.img` を作成する。次回以降は同じイメージを使用する。
 
-```sh
-export ANDROID_HOME="$HOME/Android/Sdk"
-make run
-```
+ART イメージの事前生成
+-------------
+同じ SDK ビルドの x86_64 Emulator を起動しておく。初回のビルド後、次のコマンドで
+Boot image、SystemServer、起動用アプリのコンパイル結果と、残りの同梱 APK の検証結果を生成する。
+`emulator-5554` は `adb devices` に表示されるシリアル番号に合わせる。
 
-`make android` でビルドのみ、`bash tools/run.sh` でビルド済みの構成を再起動できる。初回は SDK の system.img・vendor.img から必要なファイルを抽出し、Mesa 25.1.9 と libdrm 2.4.124 を NDK でビルドする。抽出物は `build/system/`、描画ライブラリは `build/graphics/` に置く。配布版の実行ファイル・JAR・APK を使い、プロパティ、VINTF 設定、サービスの起動順と各 Task に公開するファイルをこの構成に合わせている。
+> $ export PATH="$ANDROID_HOME/platform-tools:$PATH"
+>
+> $ python3 tools/prepare-art.py emulator-5554
+>
+> $ python3 tests/check_art.py
+>
+> $ make run
 
-- `boot/android.cfg` が Io、GPU、入力、Launcher を起動する。`boot/services.lua` にサービス一覧、`boot/system-files.lua` に各サービスの名前空間、`boot/system.lua` に起動引数と Capability の配布を定義している。
-- `ANDROID_SYSTEM_IMAGE`・`ANDROID_VENDOR_IMAGE` で配布イメージ、`ANDROID_NDK_HOME` で NDK の場所を変更できる。`L4RE_ACTIVITY_CPUS`・`L4RE_ACTIVITY_RAM_MIB` で QEMU の CPU 数とメモリ量を変更できる。既定値は 6 vCPU、12 GiB。11 アプリを順に開いてバックグラウンドに残す試験では 10 GiB でメモリ不足が発生した。
-- Launcher、サービス、ドライバ、ネットワーク Task と fork した子の CPU は [scheduler-proxy](capcomp/scheduler/README.md) が初回登録時に選ぶ。通常起動では 50 ms ごとに負荷を調べ、許可された CPU の範囲でスレッドを移動する。[負荷分散の評価](bench/scheduler/README.md) では動的移動の有無を比較できる。
-- Zygote とその子は、展開済みの APK などをプロセスごとに最大 16 件、合計 96 MiB まで再利用する。`boot/system.lua` の `--file-cache-mib` で上限を調整できる。キャッシュの容量は事前に確保しない。
-- `/data` は RAM 上にあり、QEMU 終了時に消える。
+`build/system/art/framework.tar` が元の `framework.tar` より新しければ起動時に自動で使う。
+`ANDROID_ART_IMAGE=0` で無効化できる。`ANDROID_ART_IMAGE=1` を指定すると未生成・期限切れの場合に起動を中止する。
+追加した APK や事前生成物と一致しない DEX は Android 側で検証する。
 
-`boot/system.lua` から起動するサービスとその子プロセスの Android ログは、次の設定で切り替えられる。crash バッファと Fatal は常に全文を出力する。標準出力や別途起動する netd のログはこの設定の対象外。
+ネットワーク
+-------------
+`android-network` は virtio-net と [Fuchxia の Netstack3](https://github.com/metaphorics/fuchsia-standalone) を同じ L4Re Task で実行する。
+`android-comp.so` はソケットごとに送受信用の共有領域を確保し、読み書き可能になったことを IRQ で受け取る。
+Launcher は接続元の UID と cgroup を管理する。ネットワーク Task は Netstack3 のソケットと Android の BPF プログラムを関連付ける。
 
-| 実行例 | シリアルに出力する Android ログ |
-|---|---|
-| `make run` または `ANDROID_LOG=boot make run` | 起動・描画関連のタグと SystemServiceManager の警告以上。他のタグの警告やエラーも省略する |
-| `ANDROID_LOG=compact make run` | 従来の簡略表示。Verbose・Debug を除き、複数行と反復を省略する |
-| `ANDROID_LOG=full make run` | 全タグのテキストログを省略せずに表示する |
+QEMU の user networking に接続し、Android の Ethernet サービスと NetworkStack が DHCP、経路、DNS を設定する。
+接続確認のログは `ANDROID_LOG=full` で表示できる。ホストのループバック上のサービスにはゲストから `10.0.2.2` で接続できる。
 
-### ART の事前コンパイル（任意）
+* x86_64 の単体 APK を試す場合は、専用のデータディスクを指定する。
+> $ ANDROID_DATA_IMAGE="$PWD/build/test-userdata.img" ANDROID_TEST_APK=/path/to/app.apk make run
 
-通常の起動には追加の準備は不要。事前コンパイルを試す場合は、`make android` の後、同じ SDK イメージの Android Emulator を起動し、`adb devices` で確認したシリアル番号を指定する。
+指定した APK と x86_64 の共有ライブラリを起動用アーカイブのコピーに収録する。
+インストール先は非特権の `/product/app/TestApk` である。元の APK と通常の起動用アーカイブは変更しない。
 
-```sh
-python3 tools/prepare-art.py emulator-5580
-ANDROID_ART_IMAGE=1 bash tools/run.sh
-```
+テスト方法
+=============
+* Android 互換層、Binder、ランチャーのテスト
+> $ make check
 
-生成時に ABI、ビルドの fingerprint、dex2oat のクラスパスを照合する。エミュレータ上の `dex2oat64` を使い、L4Re 側の GC と低位アドレス範囲に合わせて `boot.art`、`boot.oat`、`boot.vdex` を生成する。生成先は `build/system/art/framework.tar`。起動時の展開とコピーを減らすため、各ファイルを非圧縮で 4 KiB 境界に配置する。元の圧縮アーカイブは残る。以後の起動にエミュレータや adb は不要で、元の `framework.tar` を更新したときは再生成する。
+* GPU のバッファ転送、マッピングの寿命と再利用（KVM、GTK の OpenGL 表示、DRM の開発用ヘッダーが必要）
+> $ make check-gpu
 
-`ANDROID_ART_IMAGE=1` ではイメージを 0x40000000 に固定する。読み込みを調べる場合は `ANDROID_LOG=compact` を併用し、Zygote のログに `Could not create image space` が出ていないか確認する。
+* ストレージのテスト
+> $ make check-storage
 
-### 起動の確認と制約
+* Netstack3 の仮想リンクと virtio-net 経由の TCP・UDP 通信
+> $ make check-netstack
 
-シリアルログの `Displayed com.android.launcher3/.uioverrides.QuickstepLauncher` がホーム画面の表示を示す。ユーザー 0 の起動完了通知は `Finished processing BOOT_COMPLETED for u0` で確認できる。起動フェーズの `Starting phase 1000` は `ANDROID_LOG=compact` または `full` で確認できる。`FallbackHome` は起動中の一時画面。ホーム画面を上にスワイプするとアプリ一覧が開く。
+* Android の netbpfload、netd、経路設定、UID 制御と送受信カウンタ
+> $ make check-network
 
-[SDK イメージから取り込むアプリ](tools/android-framework.py) のうち、ホーム画面の一覧には Calendar、Camera、Clock、Contacts、Files、Gallery、Messaging、Phone、Search、Settings、WebView Browser Tester が並ぶ。SIM Toolkit（Stk.apk）も含むが、仮想 SIM がないため通信事業者のメニューは表示されない。
+* Android System WebView の JavaScript 実行と HTTPS 読み込み（JDK、Android SDK Platform、Build Tools、zip が必要）
+> $ ANDROID_PLATFORM=android-37.2 ANDROID_BUILD_TOOLS=36.0.0 bash tests/webview/build.sh
+>
+> $ ANDROID_LOG=full ANDROID_DATA_IMAGE="$PWD/build/webview/userdata.img" ANDROID_TEST_APK="$PWD/build/webview/probe.apk" make run
 
-- WebView は [起動オプション](boot/webview-command-line) で V8 の JIT を無効にしている。実行可能ページへの書き込みを必要としない構成で、ART の設定とは独立している。初期画面の表示後もページの描画には制約がある。
-- 起動時に VINTF がカーネルの SELinux ポリシーのバージョンを取得できず、Android System の警告が出る。`OK` を押すとホーム画面を操作できる。SELinux の互換処理は一部の属性とサービスアクセス判定に限定している。
-- QEMU の外部 NIC は無効。ネットワーク試験は lwIP のループバックを使う。`netd` の通信量制限で使う `quota2` と、`epoll` FD を保持した状態での `iptables-restore` の再生成は未対応。
-- カメラなどの一部のハードウェアサービスは起動しない。
+アプリ一覧から WebView Probe を開く。ローカル HTML の JavaScript で計算した値と、外部ページの配信元・タイトルを検査する。
+描画準備が整うとログに `WebProbe: PASS about:blank`、`WebProbe: PASS https://example.org/` が順に出る。
+外部ページの試験にはインターネット接続が必要。
 
-## Android の Task Profile と優先度
-
-[system.sh](tools/system.sh) が配布版の `cgroups.json` と `task_profiles.json` を取り出し、ゲストの libprocessgroup が各プロファイルの操作を決める。init を介さず起動する SurfaceFlinger には、配布版の rc に合わせて [サービス定義](boot/services.lua) で `HighPerformance`（cpu の foreground）と `SYS_NICE` 相当のスケジューリング権限を指定する。
-
-- [task_profiles.cc](android/task_profiles.cc) が `/dev/cpuctl`、`/dev/cpuset`、`/dev/blkio` の `tasks` と `cgroup.procs` を扱う。前者は指定スレッド、後者はプロセス全体に適用する。所属はゲストの `/proc/<tid>/cgroup` で確認できる。
-- [Launcher](launcher/policy.lua) は Zygote ごとに共有領域を作成する。system_server が書いた所属と nice の変更は、対象アプリの制御スレッドが次回の巡回で反映する。アプリには読み取り権限だけを渡す。
-- [優先度の変換](include/scheduling.h) では cpu の所属を優先し、ルートなら cpuset を参照する。例えば top-app では nice に −6、foreground では −2、background では +10 を加えて時間片を選ぶ。通常の nice 0 は 3 ms。固定優先度を一律 2 に保ち、実効 nice に応じて 1〜6 ms の時間片を割り当てる。これらは本実装の設定値で、ゲストが設定した nice 自体は変わらない。
-- CPU の選択は引き続き Scheduler Proxy が行う。cpuset による CPU 固定は行わない。FIFO と RR は許可されたタスクで優先度とポリシーを保持し、L4 の優先度上限内で時間片に変換する。Linux と同じリアルタイム実行順序は保証しない。
-- blkio は所属、timer slack は設定値の読み書きと継承まで対応する。I/O 帯域制御、タイマーの集約、memory・freezer・uclamp の制御は未実装。
-
-[Binder の通信先と優先度継承](binder/README.md) も同じ変換を使う。
-
-## ライセンス
-
-[MIT ライセンス](LICENSE)。外部コンポーネントの表記は [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) を参照。Android の試験用イメージおよび抽出したバイナリは本リポジトリに含めない。
+ライセンス
+=============
+MIT ライセンス。外部コンポーネントのライセンスは THIRD_PARTY_NOTICES に記載している。

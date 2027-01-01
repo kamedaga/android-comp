@@ -1,6 +1,8 @@
 #include "android.h"
 #include "lifecycle.h"
 #include <l4/sys/vcon.h>
+#include <l4/re/env>
+#include <fcntl.h>
 #include <algorithm>
 #include <cerrno>
 #include <string_view>
@@ -11,7 +13,8 @@ namespace {
 // シリアル出力は同期 IPC。起動経過の表示に不要なログは整形前に除外する。
 bool boot_tag(std::string_view tag, unsigned priority)
 {
-    return tag == "AndroidRuntime" || tag == "Zygote" || tag == "SystemServer"
+    return tag == "artd" || tag == "dex2oat64" || tag == "profman" || tag == "ArtService"
+        || tag == "AndroidRuntime" || tag == "Zygote" || tag == "SystemServer"
         || tag == "PackageManager" || tag == "ActivityManager" || tag == "ActivityTaskManager"
         || tag == "SurfaceFlinger" || tag == "Choreographer" || tag == "HWUI"
         || (tag == "SystemServiceManager" && priority >= 5);
@@ -72,6 +75,40 @@ long send_log(L4::Cap<L4::Vcon> log, std::string const &line, size_t total)
     pthread_mutex_unlock(&output);
     return result;
 }
+
+// /dev/kmsg の優先度は syslog 形式。起動ログでは warning 以上をシリアルに送る。
+struct Kmsg final : File_ops {
+    L4::Cap<L4::Vcon> log;
+    explicit Kmsg(L4::Cap<L4::Vcon> output) : log(output) {}
+    long mode() const override { return 0020600; }
+
+    long write(Thread_state &thread, Registers const &r) override
+    {
+        if (r.rdx > 4096) return -EINVAL;
+        if (!r.rdx) return 0;
+        std::string line(r.rdx, '\0');
+        if (!Guest_access(*thread.process->address_space).copy_in(line.data(), r.rsi, r.rdx))
+            return -EFAULT;
+        if (android_log_mode == Log_mode::Boot && line.size() >= 3
+            && line[0] == '<' && line[1] >= '5' && line[1] <= '7' && line[2] == '>')
+            return r.rdx;
+        State_release unlock;
+        return send_log(log, line, r.rdx);
+    }
+};
+}
+
+long open_kmsg(Thread_state &thread, unsigned flags)
+{
+    auto log = L4Re::Env::env()->get_cap<L4::Vcon>("linux_kmsg");
+    if (!log.is_valid()) return -EACCES;
+    auto file = std::make_shared<File_description>();
+    file->object = std::make_shared<File_object>();
+    file->object->kind = File_object::Kind::External;
+    file->object->ops = std::make_shared<Kmsg>(log);
+    file->object->path = "dev/kmsg";
+    file->flags = O_WRONLY;
+    return thread.files->install(std::move(file), flags & O_CLOEXEC);
 }
 
 // liblogのwritevは一つのデータグラム。時刻やTIDは送信側の申告値なので

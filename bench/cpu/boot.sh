@@ -40,7 +40,9 @@ esac
 modules=$(ARCH=amd64 perl -I"$src/tool/lib" "$packer" "$modfile" android "$path" "$w/config.bin")
 [[ "$modules" == "$kern/fiasco "* ]]
 cd "$w"
-export GDK_BACKEND=x11
+if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+    export GDK_BACKEND=${GDK_BACKEND:-wayland}
+fi
 python3 "$root/bench/cpu/capture.py" "$name" taskset -c 16-23 qemu-system-x86_64 -name "Android CPU $mode" -kernel "$bin/plain/bootstrap" -initrd "$modules" -machine q35 -accel kvm -cpu host -m 10240 -smp 6 -vga none -device virtio-gpu-gl-pci -display gtk,gl=on,show-cursor=on -device virtio-tablet-pci -device virtio-keyboard-pci -serial stdio -monitor none -nic none -no-reboot -qmp "unix:home.sock,server=on,wait=off" >"$name.stdout" 2>&1 &
 proc=$!
 trap 'if [[ -S home.sock ]]; then timeout 4 python3 "$root/bench/cpu/qmp.py"; fi;wait "$proc" || :' EXIT

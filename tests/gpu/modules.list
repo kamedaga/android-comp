@@ -1,0 +1,18 @@
+modaddr 0x01100000
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+
+entry capcomp_gpu
+roottask moe-android rom/graphics.cfg
+module l4re
+module ned
+module io
+module graphics.cfg
+module graphics.io
+module android-gpu
+module launcher.lua
+module policy.lua
+module files.lua
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module gpu-linux

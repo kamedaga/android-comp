@@ -145,8 +145,8 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
     if (transaction.offsets_size % sizeof(uint64_t) || count > Binder_max_objects
         || transaction.data_size > Buffer_limit || (transaction.flags & ~uint32_t(Transaction_flags)))
         return -EOPNOTSUPP;
-    if ((transaction.data_size && !space.readable(transaction.data, transaction.data_size))
-        || (count && !space.readable(transaction.offsets, transaction.offsets_size)))
+    if ((transaction.data_size && !Guest_access(space).input(transaction.data, transaction.data_size))
+        || (count && !Guest_access(space).input(transaction.offsets, transaction.offsets_size)))
         return -EFAULT;
     size_t cursor = payload_words(transaction.data_size) * 8;
     if ((extra & 7) || extra > Buffer_limit - cursor || (extra && !count))
@@ -251,6 +251,7 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
         }
     }
     if (extra && cursor != bytes_total) return -EINVAL;
+    Files_guard descriptors_guard(!files.empty());
     total += fd_cap_count(files);
     unsigned words = Header_words + !!count + !files.empty() + count + Fd_words * files.size();
     if (total <= Max_transfer_caps && words + 2 * total + payload_words(bytes_total) <= message.words.size())
@@ -398,6 +399,7 @@ bool decode(Process_state &process, Fd_table &table, Binder_device &device,
     }
     if (fd_offsets.size() != message.fd_count())
         return fail();
+    Files_guard descriptors_guard(!fd_offsets.empty());
     Transferred_fds files;
     std::array<unsigned, Binder_max_fds> descriptors{};
     if (!fd_offsets.empty()) {

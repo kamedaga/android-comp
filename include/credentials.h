@@ -7,8 +7,10 @@
 namespace Capcomp {
 enum class Group_op : unsigned { Membership, Inspect, Child, Member, Create, Remove, Move };
 enum Group_flags : unsigned { Populated = 1, Can_move = 2 };
+// ソケット生成時の所属は、生成元の終了後も最後の FD が閉じるまで参照する。
+enum Socket_group_op : unsigned { Hold_group = 256, Lookup_group, Release_group };
 struct Group_path { char text[192]; };
-// 子Task内の空ディレクトリ名にだけ使う。資格情報や公開先の選択には使わない。
+// system_server が指定したアプリ名。Launcher がアプリ専用ストレージの範囲を決める。
 struct App_name { char text[192]; };
 enum class App_domain : unsigned { Default, Platform, Privileged };
 
@@ -40,10 +42,10 @@ struct App_issuer : L4::Kobject_t<App_issuer, L4::Kobject, 0x5a6a> {
     using Rpcs = L4::Typeid::Rpcs<prepare_t, finish_t>;
 };
 
-// Launcher が子へ直接配置した初期オブジェクト。親に返すのは名前と位置だけ。
+// Launcher が子へ直接配置した初期オブジェクト。親に返すのは名前だけ。
 struct Spawn_reply {
     unsigned owner, uid, inherit_suspend, count;
-    struct Entry { unsigned slot; char name[16]; } caps[20];
+    struct Entry { char name[16]; } caps[27];
 
     // Native_task の標準 allocator と同じスロットを使い、他の名前は標準領域の後に置く。
     static unsigned slot_for(char const *name, unsigned index)

@@ -102,7 +102,7 @@ long xtables_option(Thread_state &thread, Registers const &r, bool ipv6)
         constexpr struct { char const *name; unsigned revision; } extensions[] = {
             {"CONNMARK", 2}, {"MARK", 2}, {"NFLOG", 0}, {"REJECT", 0}, {"TCPMSS", 0},
             {"bpf", 1}, {"connmark", 1}, {"conntrack", 3}, {"mark", 1}, {"policy", 0},
-            {"tcp", 0}, {"u32", 0}
+            {"tcp", 0}, {"u32", 0}, {"quota2", 3}
         };
         for (auto const &ext : extensions)
             if (!strcmp(reinterpret_cast<char const *>(data), ext.name))

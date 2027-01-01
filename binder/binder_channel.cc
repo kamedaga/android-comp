@@ -145,7 +145,7 @@ static bool handle_channel_setup(Binder_device &device, Message const &message, 
     auto &ch = *device.server_channels[slot_id];
     ch.id = uint32_t(slot_id);
     static uint32_t next_channel_gen = 1;
-    ch.generation = next_channel_gen++;
+    ch.generation = __atomic_fetch_add(&next_channel_gen, 1, __ATOMIC_RELAXED);
     ch.client_pid = cred->pid;
     ch.client_cpu = uint32_t(message.words[0]);
     ch.credential_label = cred->label;
@@ -358,6 +358,7 @@ static bool handle_channel_bind_fd(Process_state &process, Binder_device &device
         if (!L4::Ipc::Snd_fpage(items[2 * i], items[2 * i + 1]).cap_received())
             return false;
     Transferred_fds files;
+    Files_guard descriptors_guard;
     if (decode_fds(fd_words, 1, device.objects.slots, 1, process.family, files,
                    Fd_transport::Delegated, device.objects.owner) < 0 || files.size() != 1)
         return false;
@@ -615,15 +616,19 @@ bool ensure_channel_bound_node(Binder_device &device, Client_channel &ch, Gate &
 }
 
 bool ensure_channel_bound_object(Binder_device &device, Client_channel &ch, Gate &target,
-                                 uint32_t handle, Binder_node const &node, uint32_t &out_slot)
+                                 uint32_t handle, Binder_node &node, uint32_t &out_slot)
 {
     for (auto const &b : ch.bound_exports)
         if (b.node_label == node.label) {
             out_slot = b.slot;
             return true;
         }
-    if (!device.objects.owner || !node.weak.cap.is_valid() || !node.strong.cap.is_valid())
+    if (!device.objects.owner || !node.weak.pin())
         return false;
+    if (!node.strong.pin()) {
+        device.refresh(device.notices);
+        return false;
+    }
     auto target_cap = target.cap();
     auto ch_gate = ch.server_channel_gate.get();
     auto weak_cap = node.weak.cap.get();
@@ -650,6 +655,7 @@ bool ensure_channel_bound_object(Binder_device &device, Client_channel &ch, Gate
         slot = ok ? uint32_t(mr[0]) : UINT32_MAX;
         lock_state();
         --device.objects.publishing;
+        device.refresh(device.notices);
     }
     if (!ok || slot >= Server_channel::Max_bound_imports || !recheck_target(device, handle, ch.owner, target))
         return false;

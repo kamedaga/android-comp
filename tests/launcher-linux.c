@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -27,8 +28,23 @@ static int connect_to(const char *path)
     return -1;
 }
 
+// The parent has 24 MiB and each app gets 16 MiB. The source and the
+// two concurrent private copies cannot all fit in the parent's budget.
+enum { Cow_size = 10 * 1024 * 1024 };
+static volatile unsigned char *pages;
+
+static void check_pages(unsigned char value)
+{
+    for (size_t i = 0; i < Cow_size; i += 4096)
+        CHECK(pages[i] == value);
+}
+
 static void child(int writer)
 {
+    for (size_t i = 0; i < Cow_size; i += 4096) {
+        CHECK(pages[i] == 37);
+        pages[i] = writer ? 11 : 22;
+    }
     uint32_t header[2] = {0x20080522, 0}, caps[6] = {};
     CHECK(syscall(SYS_capget, header, caps) == 0);
     CHECK(caps[3] == (writer ? 16U : 0) && caps[4] == caps[3]);
@@ -54,7 +70,6 @@ static void child(int writer)
         CHECK(write(client, command, sizeof(command)-1) == sizeof(command)-1);
         unsigned char response[5];
         CHECK(read(client, response, 5) == 5 && !response[4]);
-        close(client);
         unsigned id = (unsigned)response[0] << 24 | (unsigned)response[1] << 16
                       | (unsigned)response[2] << 8 | response[3];
         int group = open("/dev/cpuctl/top-app/cgroup.procs", O_WRONLY);
@@ -62,6 +77,9 @@ static void child(int writer)
         int n = snprintf(number, sizeof(number), "%u", id);
         CHECK(group >= 0 && write(group, number, n) == n && !close(group));
         CHECK(!syscall(SYS_setpriority, 0, id, 5));
+        // Keep both sets of private copies live until the sibling has checked its pages.
+        CHECK(read(client, response, 1) == 1 && response[0] == '!');
+        close(client);
     } else {
         CHECK(syscall(SYS_sched_setscheduler, 0, 1, &priority) < 0 && errno == EPERM);
         // Both children use UID 1000. Only the writer may change a sibling.
@@ -73,6 +91,7 @@ static void child(int writer)
         CHECK(group >= 0 && read(group, text, sizeof(text) - 1) > 0 && !close(group));
         CHECK(strstr(text, "1:cpu:/top-app\n"));
     }
+    check_pages(writer ? 11 : 22);
     _exit(0);
 }
 
@@ -107,6 +126,9 @@ int main(int argc, char **argv)
     setbuf(stdout, NULL);
     int server = atoi(getenv("ANDROID_SOCKET_zygote"));
     CHECK(listen(server, 1) == 0);
+    pages = mmap(NULL, Cow_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pages != MAP_FAILED);
+    for (size_t i = 0; i < Cow_size; i += 4096) pages[i] = 37;
     pid_t writer = fork();
     CHECK(writer >= 0);
     if (!writer) {
@@ -127,8 +149,12 @@ int main(int argc, char **argv)
     }
     unsigned char response[] = {app >> 24, app >> 16, app >> 8, app, 0};
     CHECK(write(connection, response, sizeof(response)) == sizeof(response));
-    join(writer);
     join(app);
+    CHECK(write(connection, "!", 1) == 1);
+    join(writer);
+    check_pages(37);
+    CHECK(munmap((void *)pages, Cow_size) == 0);
+    puts("PASS: independent app CoW budgets.");
     CHECK(fork() < 0 && errno == EACCES);
     puts("PASS: cross-task profile and priority.");
     puts("PASS: separate grants for same UID.");

@@ -22,6 +22,7 @@ constexpr long Channel_bind_node_protocol = 0x5a73;
 constexpr long Channel_bind_object_protocol = 0x5a74;
 constexpr long Channel_bind_fd_protocol = 0x5a75;
 constexpr long Channel_rebind_protocol = 0x5a76;
+constexpr long Failed_reply_protocol = 0x5a77;
 constexpr uint64_t Channel_base = 0x4243484e00000000ULL;
 constexpr size_t Fast_reply_inline_limit = (L4_UTCB_GENERIC_DATA_SIZE - 3) * sizeof(l4_umword_t);
 constexpr uint64_t Fast_rebind = 1ULL << 60;

@@ -1,7 +1,7 @@
 use crate::engine::Link;
 use crate::interface::Device;
 use crate::netlink::*;
-use libc::{EADDRNOTAVAIL, EAFNOSUPPORT, EEXIST, EINVAL, ENODEV, ENOSPC, EOPNOTSUPP, ESRCH};
+use libc::{EADDRNOTAVAIL, EAFNOSUPPORT, EEXIST, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP, ESRCH};
 use netstack3::base::SubnetMatcher;
 use netstack3::base::{MarkDomain, MarkMatcher, MarkMatchers};
 use netstack3::core_stack::device::{BoundInterfaceMatcher, InterfaceMatcher};
@@ -216,20 +216,19 @@ impl Network {
             }
         }
         let pos = self.rows.iter().position(|old| old.matches(&row));
-        let mut rows = self.rows.clone();
-        if delete {
-            rows.remove(pos.ok_or(ESRCH)?);
+        // Keep only the changed row for rollback if Netstack rejects the update.
+        let previous = if delete {
+            Some(self.rows.remove(pos.ok_or(ESRCH)?))
         } else if let Some(pos) = pos {
             if flags & 0x200 != 0 || base == NEWADDR {
                 return Err(EEXIST);
             }
-            rows[pos] = row.clone();
+            Some(std::mem::replace(&mut self.rows[pos], row.clone()))
         } else {
-            if rows.len() >= 4096 || body.len() > 4096 {
-                return Err(ENOSPC);
-            }
-            rows.push(row.clone());
-        }
+            self.rows.try_reserve(1).map_err(|_| ENOMEM)?;
+            self.rows.push(row.clone());
+            None
+        };
         let (stack, eth) = match link {
             Link::Isolated(s) => (s, None),
             Link::Ethernet(e) => {
@@ -237,12 +236,19 @@ impl Network {
                 (&mut e.stack, Some(device))
             }
         };
-        match body[0] {
-            2 => self.v4.apply(stack, &self.lo, eth, &rows, &row, delete)?,
-            10 => self.v6.apply(stack, &self.lo, eth, &rows, &row, delete)?,
-            _ => return Err(EAFNOSUPPORT),
+        let result = match body[0] {
+            2 => self.v4.apply(stack, &self.lo, eth, &self.rows, &row, delete),
+            10 => self.v6.apply(stack, &self.lo, eth, &self.rows, &row, delete),
+            _ => Err(EAFNOSUPPORT),
+        };
+        if let Err(error) = result {
+            match (pos, previous) {
+                (Some(i), Some(old)) if delete => self.rows.insert(i, old),
+                (Some(i), Some(old)) => self.rows[i] = old,
+                _ => { self.rows.pop(); }
+            }
+            return Err(error);
         }
-        self.rows = rows;
         self.multicast(row.group(), kind, &row.body);
         Ok(())
     }

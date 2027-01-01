@@ -16,7 +16,8 @@ end
 local function run(fixed)
   local caps = policy.guest(24)
   policy.allow_fork(caps, 48)
-  local gate, owner = policy.principal(0, fixed and 100 or 1, "u:r:zygote:s0")
+  -- 動的な発行範囲の先頭に固定 PID を置き、両方の親がこの番号を飛ばすことを確認する。
+  local gate, owner = policy.principal(0, fixed and 128 or 1, "u:r:zygote:s0")
   caps.launcher = gate
   caps.linux_stdout = L4.Env.log:m("r")
   caps.linux_files = files("parent")

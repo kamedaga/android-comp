@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mount.h>
 #include <sys/file.h>
 #include <sys/prctl.h>
@@ -498,17 +499,47 @@ static void receive_app(int fd, int ready, pid_t pid)
     puts("PASS: Launcher credentials on Binder RPC.");
 }
 
+static int issued_id(pid_t id)
+{
+    return id >= 1000 && (id - 1000) % 7 == 0;
+}
+
 static void *app_thread(void *argument)
 {
     CHECK(getpid() == *(pid_t *)argument && syscall(SYS_gettid) != getpid());
+    CHECK(issued_id(syscall(SYS_gettid)));
     CHECK(getuid() == 10001 && getgid() == 10002);
     check_suspend(0, 0);
     return argument;
 }
 
+static int shared_process(void *arg)
+{
+    return *(int *)arg != syscall(SYS_gettid) || getpid() != syscall(SYS_gettid);
+}
+
+static void check_id_provider(void)
+{
+    _Alignas(16) unsigned char stack[8192];
+    int tid = -1, status;
+    int flags = CLONE_VM | CLONE_CHILD_SETTID | SIGCHLD;
+    const int errors[] = {EAGAIN, EIO, EIO};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+        CHECK(clone(shared_process, stack + sizeof(stack), flags, &tid, NULL, NULL, &tid) == -1);
+        CHECK(errno == errors[i] && tid == -1);
+    }
+    for (int i = 0; i < 2; ++i) {
+        pid_t pid = clone(shared_process, stack + sizeof(stack), flags, &tid, NULL, NULL, &tid);
+        CHECK(pid == 1000 + i * 7 && tid == pid);
+        CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+    }
+    puts("PASS: external PID allocation, retry and retirement.");
+}
+
 static void app_storage(void)
 {
     struct stat st;
+    check_id_provider();
     CHECK(unshare(CLONE_NEWNS) == 0);
     CHECK(mount("tmpfs", "/data/data", "tmpfs", MS_NOSUID|MS_NODEV|MS_NOEXEC,
                 "uid=0,gid=0,mode=0751") < 0 && errno == EPERM);
@@ -522,7 +553,7 @@ static void app_storage(void)
     int ready[2];
     CHECK(pipe(ready) == 0);
     pid_t pid = fork();
-    CHECK(pid >= 0);
+    CHECK(pid == 0 || issued_id(pid));
     if (!pid) {
         close(ready[1]);
         CHECK(geteuid() == 0 && getppid() == 1);
@@ -575,8 +606,10 @@ static void app_storage(void)
         pthread_t worker;
         pid_t self = getpid();
         void *reply;
-        CHECK(pthread_create(&worker, NULL, app_thread, &self) == 0);
-        CHECK(pthread_join(worker, &reply) == 0 && reply == &self);
+        for (int i = 0; i < 2; ++i) {
+            CHECK(pthread_create(&worker, NULL, app_thread, &self) == 0);
+            CHECK(pthread_join(worker, &reply) == 0 && reply == &self);
+        }
         puts("PASS: app thread shares identity without process creation.");
         app_transaction(ready[0]);
         CHECK(stat("/data/user_de/0/test.client", &st) == 0 && st.st_uid == 10001);

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "../virtio_pci.h"
+#include "../split_ring.h"
+#include <vector>
 #include <l4/l4virtio/virtio_net.h>
 #include <cstddef>
 
@@ -24,12 +25,13 @@ public:
     void acknowledge();
 
 private:
-    static constexpr unsigned depth = 128;
-    struct Ring;
-    struct Queue {
-        Ring *ring = nullptr;
+    l4_size_t dma_bytes;
+    struct Queue : Virtio::Split_ring {
+        size_t offset, stride;
+        uint8_t *buffers;
+        uint8_t *buffer(unsigned id) { return buffers + id * stride; }
         volatile uint16_t *notify = nullptr;
-        bool pending[depth]{};
+        std::vector<uint8_t> pending;
         uint16_t seen = 0, sent = 0;
         unsigned count = 0;
         void publish(unsigned id, unsigned size);
@@ -47,7 +49,7 @@ private:
     unsigned link_mtu = 1500;
     bool status_feature;
     Queue rx, tx;
-    uint16_t available[depth];
+    std::vector<uint16_t> available;
     unsigned free_count = 0;
     l4_addr_t mapping = 0;
     L4Re::Dma_space::Dma_addr base;

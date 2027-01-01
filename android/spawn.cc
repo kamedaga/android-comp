@@ -23,6 +23,8 @@ long configure_child(Task_setup &setup, Spawn_reply const &reply)
     setup.ready_timeout_seconds = 30;
     setup.inherit_named = false;
     setup.inherit_suspend = reply.inherit_suspend;
+    setup.signal_grant = reply.signal_manager ? Signal_grant::Manager : Signal_grant::Application;
+    setup.signal_uid = reply.uid;
     return 0;
 }
 

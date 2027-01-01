@@ -7,10 +7,6 @@
 
 namespace Capcomp {
 
-// 画面遷移では 64 参照だけで 128 個の gate を運ぶ。本文と認証用の
-// 権限も必要なので、分割転送の上限を Parcel のオブジェクト数と分ける。
-constexpr size_t Binder_max_objects = 128;
-constexpr size_t Binder_max_items = 2 * Binder_max_objects + Max_transfer_caps;
 constexpr uint64_t Binder_delete_label = 0x4244454c00000000ULL;
 
 struct Binder_node {

@@ -1,5 +1,8 @@
 // Exercise VirGL vertex buffers through the standard virtio-gpu DRM ABI.
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <string.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -8,15 +11,20 @@
 
 #define CHECK(test) do { if (!(test)) { perror(#test); return __LINE__; } } while (0)
 
-enum { MiB = 1024 * 1024, Bytes = 8 * MiB, Count = 9 };
+enum { MiB = 1024 * 1024, Bytes = 8 * MiB, Count = 33 };
 
-static int allocate(int fd, unsigned size, struct drm_virtgpu_resource_create *bo, unsigned char **data)
+static int create(int fd, unsigned size, struct drm_virtgpu_resource_create *bo)
 {
     *bo = (struct drm_virtgpu_resource_create){
         .target = 0, .format = 64, .bind = 1 << 4, // BUFFER, R8_UNORM, VERTEX_BUFFER
         .width = size, .height = 1, .depth = 1, .array_size = 1, .size = size
     };
-    CHECK(!ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, bo));
+    return ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, bo);
+}
+
+static int allocate(int fd, unsigned size, struct drm_virtgpu_resource_create *bo, unsigned char **data)
+{
+    CHECK(!create(fd, size, bo));
     struct drm_virtgpu_map map = {.handle = bo->bo_handle};
     CHECK(!ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &map));
     *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
@@ -25,10 +33,33 @@ static int allocate(int fd, unsigned size, struct drm_virtgpu_resource_create *b
     return 0;
 }
 
-int main(void)
+// The driver's grant is shared by all runs. Leave every remaining GEM
+// handle and the DRM fd open when the guest is killed.
+static int exhaust(int fd)
+{
+    struct drm_virtgpu_resource_create bo;
+    unsigned first = 0;
+    unsigned count = 0;
+    while (!create(fd, 32 * MiB, &bo)) {
+        if (!count) first = bo.bo_handle;
+        ++count;
+        CHECK(count <= 11);
+    }
+    CHECK(errno == ENOMEM && count >= 8);
+    struct drm_gem_close drop = {.handle = first};
+    CHECK(!ioctl(fd, DRM_IOCTL_GEM_CLOSE, &drop));
+    CHECK(!create(fd, 32 * MiB, &bo));
+    printf("GPU quota reached after %u buffers, replacement succeeded\n", count);
+    fflush(stdout);
+    kill(getpid(), SIGKILL);
+    return 1;
+}
+
+int main(int argc, char **argv)
 {
     int fd = open("/dev/dri/renderD128", O_RDWR);
     CHECK(fd >= 0);
+    if (argc == 2 && !strcmp(argv[1], "exhaust")) return exhaust(fd);
     // A full-size first allocation cannot share the command area.
     struct drm_virtgpu_resource_create full;
     unsigned char *pages;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../virtio_pci.h"
+#include "../split_ring.h"
 
 void require(bool ok, char const *reason);
 
@@ -11,6 +11,7 @@ class Transport
   L4Re::Util::Unique_cap<L4Re::Dataspace> memory;
   L4Re::Util::Unique_cap<L4::Icu> icu;
   Virtio::Pci_irq irq;
+  Virtio::Split_ring ring;
   Queue *queue;
   uint64_t base;
   volatile uint16_t *notify;

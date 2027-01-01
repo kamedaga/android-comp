@@ -40,7 +40,7 @@ static bool peek_ring(Server_channel &ch, uint64_t head, Ring_entry &entry,
         }
         if (entry.size > Fast_sync_limit || !(entry.flags & One_way)
             || (entry.flags & ~Transaction_flags) || (entry.flags & Clear_buf)
-            || entry.node_slot >= ch.bound_count) {
+            || entry.node_slot >= ch.bound_nodes.size()) {
             ch.ring_broken = true;
             return false;
         }
@@ -119,8 +119,7 @@ bool drain_channel_ring_to_queue(Process_state &process, Binder_device &device,
 
 bool bound_to(Server_channel const &ch, uint64_t node)
 {
-    auto end = ch.bound_nodes + ch.bound_count;
-    return std::find(ch.bound_nodes, end, node) != end;
+    return std::find(ch.bound_nodes.begin(), ch.bound_nodes.end(), node) != ch.bound_nodes.end();
 }
 
 // 通常経路に切り替わるとき、同じnodeの未読onewayを追い越さない。

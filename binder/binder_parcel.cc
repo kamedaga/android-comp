@@ -22,7 +22,7 @@ static bool fd_array(unsigned char const *data, size_t size, uint64_t const *off
     if (sizeof(Fd_array) > size - offsets[i]) return false;
     Fd_array fds;
     std::memcpy(&fds, data + offsets[i], sizeof(fds));
-    if (fds.parent >= i || fds.count > Binder_max_fds || (fds.offset & 3)) return false;
+    if (fds.parent >= i || (fds.offset & 3)) return false;
     Buffer_object parent;
     if (sizeof(parent) > size - offsets[fds.parent]) return false;
     std::memcpy(&parent, data + offsets[fds.parent], sizeof(parent));
@@ -142,7 +142,7 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
 {
     auto &space = *thread.process->address_space;
     size_t count = transaction.offsets_size / sizeof(uint64_t);
-    if (transaction.offsets_size % sizeof(uint64_t) || count > Binder_max_objects
+    if (transaction.offsets_size % sizeof(uint64_t) || count > transaction.data_size / sizeof(Flat_object)
         || transaction.data_size > Buffer_limit || (transaction.flags & ~uint32_t(Transaction_flags)))
         return -EOPNOTSUPP;
     if ((transaction.data_size && !Guest_access(space).input(transaction.data, transaction.data_size))
@@ -161,22 +161,29 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
     // 小さい要求では従来どおりUTCB内に収める。objectがある場合は変換用の領域も見積もる。
     std::array<unsigned char, sizeof(message.words)> small{};
     auto payload = small.data();
-    auto allocate_payload = [&]() -> long {
+    auto allocate_payload = [&](size_t fds) -> long {
         if (!space.memory.is_valid())
             return -EACCES;
-        size_t bytes = external_bytes(bytes_total, count);
+        size_t bytes = external_bytes(bytes_total, count, fds);
         message.outgoing = std::make_unique<Local_dataspace>();
         if (message.outgoing->allocate(bytes, space.memory) < 0)
             return -ENOMEM;
         payload = message.outgoing->data;
         return 0;
     };
+    // FD 配列の個数は変換時に確定する。ゲストの本文を再読せずに
+    // Dataspace を必要な長さで確保する。オブジェクトがなければ直接コピーする。
+    std::vector<unsigned char> scratch;
     if (bytes_total > small.size()) {
-        long error = allocate_payload();
-        if (error < 0)
-            return error;
+        if (count) {
+            scratch.resize(bytes_total);
+            payload = scratch.data();
+        } else {
+            long error = allocate_payload(0);
+            if (error < 0) return error;
+        }
     }
-    std::array<uint64_t, Binder_max_objects> offsets{};
+    std::vector<uint64_t> offsets(count);
     {
         Guest_access access(space);
         if (!access.copy_in(payload, transaction.data, transaction.data_size)
@@ -186,10 +193,10 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
     Transferred_fds files;
     // 返信先と強参照はfdを運ぶ。RだけのgateではFiascoが通知用IRQのSを落とし、
     // 受信側がepoll用のThreadにbindできない。gate自体の管理権は渡さない。
-    std::array<bool, Binder_max_items> transfer_s{};
+    std::vector<bool> transfer_s(caps.size() + 2 * count);
     if (caps.size() >= 2)
         transfer_s[1] = true;
-    std::array<bool, Binder_max_objects> returning{};
+    std::vector<bool> returning(count);
     size_t end = 0, total = caps.size();
     for (size_t i = 0; i < count; ++i) {
         uint64_t offset = offsets[i];
@@ -203,7 +210,7 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
         case Binder_fda: {
             size_t start, n;
             if (!fd_array(payload, transaction.data_size, offsets.data(), i, start, n)) return -EINVAL;
-            if (n > Binder_max_fds - files.size()) return -EMSGSIZE;
+            if (n > bytes_total / sizeof(uint32_t) - files.size()) return -EMSGSIZE;
             end = offset + sizeof(Fd_array);
             for (size_t j = 0; j < n; ++j) {
                 uint32_t fd;
@@ -242,7 +249,7 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
             auto file = thread.files->share(fd);
             if (!file)
                 return -EBADF;
-            if (files.size() == Binder_max_fds)
+            if (files.size() == bytes_total / sizeof(uint32_t))
                 return -EMSGSIZE;
             files.push_back(file);
             break;
@@ -260,13 +267,14 @@ long encode(Thread_state &thread, Binder_device &device, Transaction const &tran
         // 複数の共有メモリを渡すとCapabilityだけでUTCBがほぼ埋まる。
         // オフセット表とfd情報も本文に続けて同じDataspaceに置く。
         words = Header_words + !!count + !files.empty();
-        if (!transaction.data_size || total + 1 > Binder_max_items)
+        if (!transaction.data_size)
             return -EMSGSIZE;
         if (!message.outgoing) {
-            long error = allocate_payload();
+            auto source = payload;
+            long error = allocate_payload(files.size());
             if (error < 0)
                 return error;
-            std::memcpy(payload, small.data(), bytes_total);
+            std::memcpy(payload, source, bytes_total);
         }
     }
     long protocol = !files.empty() ? Files_protocol : count ? Objects_protocol : Transaction_protocol;
@@ -371,7 +379,7 @@ bool decode(Process_state &process, Fd_table &table, Binder_device &device,
         return false;
     };
     std::vector<size_t> fd_offsets;
-    std::array<bool, Binder_max_fds> borrowed{};
+    std::vector<bool> borrowed(message.fd_count());
     for (size_t i = 0; i < message.count(); ++i) {
         auto address = message.data() + message.offsets()[i];
         Flat_object object;
@@ -380,7 +388,7 @@ bool decode(Process_state &process, Fd_table &table, Binder_device &device,
         if (object.type == Binder_fda) {
             size_t start, n;
             if (!fd_array(message.data(), message.parcel_size(), message.offsets(), i, start, n)
-                || n > Binder_max_fds - fd_offsets.size()) return fail();
+                || n > message.fd_count() - fd_offsets.size()) return fail();
             for (size_t j = 0; j < n; ++j) {
                 borrowed[fd_offsets.size()] = true;
                 fd_offsets.push_back(start + j * 4);
@@ -388,7 +396,7 @@ bool decode(Process_state &process, Fd_table &table, Binder_device &device,
             continue;
         }
         if (object.type == Binder_fd) {
-            if (fd_offsets.size() == Binder_max_fds || object.pointer != fd_offsets.size() || object.cookie)
+            if (fd_offsets.size() == message.fd_count() || object.pointer != fd_offsets.size() || object.cookie)
                 return fail();
             fd_offsets.push_back(message.offsets()[i]);
             continue;
@@ -401,7 +409,7 @@ bool decode(Process_state &process, Fd_table &table, Binder_device &device,
         return fail();
     Files_guard descriptors_guard(!fd_offsets.empty());
     Transferred_fds files;
-    std::array<unsigned, Binder_max_fds> descriptors{};
+    std::vector<unsigned> descriptors(message.fd_count());
     if (!fd_offsets.empty()) {
         size_t caps = fd_cap_count(message.fd_words(), fd_offsets.size());
         if (!caps || index + caps != message.item_count())
@@ -414,7 +422,7 @@ bool decode(Process_state &process, Fd_table &table, Binder_device &device,
         if (!table.find_free_fds(descriptors.data(), fd_offsets.size()))
             return fail();
         if (decode_fds(message.fd_words(), fd_offsets.size(), device.objects.slots,
-                       index, process.family, files, Fd_transport::Delegated, device.objects.owner) < 0)
+                       index, files, Fd_transport::Delegated, device.objects.owner) < 0)
             return fail();
         index += caps;
         for (size_t i = 0; i < fd_offsets.size(); ++i) {

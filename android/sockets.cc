@@ -76,10 +76,11 @@ void control_socket(Thread_state &thread, Environment &environment, std::string_
 void initialize_sockets(Thread_state &thread, Environment *environment)
 {
     if (!environment) {
-        for (auto const &entry : thread.files->entries()) {
-            if (!entry.description) continue;
-            auto endpoint = entry.description->object->unix_socket;
-            if (endpoint && !entry.description->object->socket && !endpoint->peer.empty() && !endpoint->service)
+        auto &files = *thread.files;
+        for (unsigned i = files.next_open(); i < Nr_open; i = files.next_open(i + 1)) {
+            auto &object = *files.get(i)->object;
+            auto endpoint = object.unix_socket;
+            if (endpoint && !object.socket && !endpoint->peer.empty() && !endpoint->service)
                 endpoint->service = local_service(endpoint->peer.bytes, endpoint->type);
         }
         return;

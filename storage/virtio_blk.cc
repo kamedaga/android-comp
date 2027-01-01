@@ -19,35 +19,11 @@ void require(bool ok, char const *reason)
 
 namespace
 {
-constexpr unsigned depth = 32;
 constexpr unsigned chunk = 128 * 1024;
 constexpr unsigned sectors_per_block = block_size / 512;
 constexpr unsigned chain = 3; // header, optional data, device status
 enum { Next = 1, Device_write = 2 };
 } // namespace
-
-struct Virtio_blk::Ring {
-  static_assert(slots * chain <= depth);
-  struct Desc {
-    uint64_t address;
-    uint32_t length;
-    uint16_t flags, next;
-  };
-  struct Used {
-    uint32_t id, length;
-  };
-  alignas(16) Desc desc[depth];
-  struct {
-    uint16_t flags, index, ring[depth];
-  } avail;
-  struct {
-    uint16_t flags, index;
-    Used ring[depth];
-  } used;
-  l4virtio_block_header_t header[slots];
-  uint8_t status[slots];
-  alignas(16) uint8_t data[slots][chunk];
-};
 
 Virtio_blk::Virtio_blk()
 {
@@ -94,10 +70,23 @@ void Virtio_blk::setup_ring(L4::Cap<L4vbus::Vbus> bus, Pci &pci, volatile Common
       bus->assign_dma_domain(pci.domain, L4VBUS_DMAD_BIND | L4VBUS_DMAD_L4RE_DMA_SPACE, dma.get()),
       "dma domain");
   memory = L4Re::chkcap(L4Re::Util::make_unique_cap<L4Re::Dataspace>());
-  l4_size_t size = l4_round_page(sizeof(Ring));
-  chksys(env->mem_alloc()->alloc(size, memory.get(),
-                                 L4Re::Mem_alloc::Continuous | L4Re::Mem_alloc::Pinned),
-         "allocate ring");
+  cfg.select = 0;
+  require(!cfg.enable && cfg.size >= chain, "queue unavailable");
+  ring.layout(cfg.size);
+  slots = ring.depth / chain;
+  l4_size_t bytes;
+  for (;;) {
+    ring.status_offset = ring.payload + sizeof(*ring.header) * slots;
+    ring.data_offset = (ring.status_offset + slots + 15) & ~size_t(15);
+    bytes = l4_round_page(ring.data_offset + size_t(chunk) * slots);
+    auto error = env->mem_alloc()->alloc(bytes, memory.get(),
+                     L4Re::Mem_alloc::Continuous | L4Re::Mem_alloc::Pinned);
+    if (error >= 0) break;
+    if (slots == 1) chksys(error, "allocate ring");
+    slots /= 2;
+  }
+  requests = std::make_unique<Slot[]>(slots);
+  l4_size_t size = bytes;
   auto ds = L4::Ipc::make_cap_rw(memory.get());
   l4_addr_t addr = 0;
   chksys(env->rm()->attach(&addr, size, L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW, ds),
@@ -105,14 +94,11 @@ void Virtio_blk::setup_ring(L4::Cap<L4vbus::Vbus> bus, Pci &pci, volatile Common
   chksys(dma->map(ds, 0, &size, L4Re::Dma_space::Attributes::None, L4Re::Dma_space::Bidirectional,
                   &base),
          "map dma");
-  require(size == l4_round_page(sizeof(Ring)), "short DMA map");
-  ring = ::new (reinterpret_cast<void *>(addr)) Ring{};
-  cfg.select = 0;
-  require(cfg.size >= depth && !cfg.enable, "queue size");
-  cfg.size = depth;
-  set_address(cfg.desc, base + offsetof(Ring, desc));
-  set_address(cfg.driver, base + offsetof(Ring, avail));
-  set_address(cfg.device, base + offsetof(Ring, used));
+  require(size == bytes, "short DMA map");
+  ring.bind(cfg, addr, base);
+  ring.header = reinterpret_cast<l4virtio_block_header_t *>(addr + ring.payload);
+  ring.status = reinterpret_cast<uint8_t *>(addr + ring.status_offset);
+  ring.data = reinterpret_cast<uint8_t *>(addr + ring.data_offset);
   notify = pci.notification(cfg.notify_offset);
   cfg.enable = 1;
 }
@@ -122,7 +108,7 @@ void Virtio_blk::fail(char const *reason) const
 {
   failed = true;
   printf("f2fs-storage failed: %s\n", reason);
-  for (auto &request : requests)
+  for (auto &request : std::span(requests.get(), slots))
     request.done.notify_one();
   available.notify_all();
 }
@@ -148,8 +134,8 @@ void Virtio_blk::fail(char const *reason) const
 
 void Virtio_blk::complete()
 {
-  while (__atomic_load_n(&ring->used.index, __ATOMIC_ACQUIRE) != seen) {
-    auto used = ring->used.ring[seen++ % depth];
+  while (__atomic_load_n(&ring.used->index, __ATOMIC_ACQUIRE) != seen) {
+    auto used = ring.entries[seen++ % ring.depth];
     unsigned i = used.id / chain;
     if (i >= slots || used.id % chain || requests[i].state != Pending)
       return fail("unexpected used descriptor");
@@ -157,7 +143,7 @@ void Virtio_blk::complete()
     if (used.length > slot.expected || !used.length)
       return fail("invalid completion length");
     if (used.length != slot.expected)
-      ring->status[i] = L4VIRTIO_BLOCK_S_IOERR;
+      ring.status[i] = L4VIRTIO_BLOCK_S_IOERR;
     slot.state = Completed;
     slot.done.notify_one();
   }
@@ -193,13 +179,13 @@ Result<void> Virtio_blk::submit(unsigned i, uint32_t op, uint64_t sector, unsign
   uint16_t data = head + 1;
   uint16_t status = head + 2;
   bool input = op == L4VIRTIO_BLOCK_T_IN;
-  ring->header[i] = {op, 0, sector};
-  ring->status[i] = 0xff;
-  ring->desc[head] = {base + offsetof(Ring, header) + sizeof(ring->header[i]) * i,
-                      sizeof(ring->header[i]), Next, bytes ? data : status};
-  ring->desc[data] = {base + offsetof(Ring, data) + chunk * i, bytes,
+  ring.header[i] = {op, 0, sector};
+  ring.status[i] = 0xff;
+  ring.desc[head] = {base + ring.payload + sizeof(ring.header[i]) * i,
+                      sizeof(ring.header[i]), Next, bytes ? data : status};
+  ring.desc[data] = {base + ring.data_offset + chunk * i, bytes,
                       uint16_t(input ? Next | Device_write : Next), status};
-  ring->desc[status] = {base + offsetof(Ring, status) + i, 1, Device_write, 0};
+  ring.desc[status] = {base + ring.status_offset + i, 1, Device_write, 0};
 
   std::unique_lock lock(mutex);
   if (failed)
@@ -207,16 +193,16 @@ Result<void> Virtio_blk::submit(unsigned i, uint32_t op, uint64_t sector, unsign
   auto &slot = requests[i];
   slot.expected = 1 + (input ? bytes : 0);
   slot.state = Pending;
-  ring->avail.ring[sent % depth] = head;
+  ring.ids[sent % ring.depth] = head;
   // Publish descriptors and data before ringing the PCI doorbell.
-  __atomic_store_n(&ring->avail.index, ++sent, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ring.avail->index, ++sent, __ATOMIC_SEQ_CST);
   *notify = 0;
   if (!slot.done.wait_for(lock, std::chrono::seconds(30),
                           [&] { return failed || slot.state == Completed; }))
     fail("block request timed out");
   if (failed)
     return std::unexpected(std::errc::no_such_device);
-  if (ring->status[i] != L4VIRTIO_BLOCK_S_OK)
+  if (ring.status[i] != L4VIRTIO_BLOCK_S_OK)
     return std::unexpected(std::errc::io_error);
   return {};
 }
@@ -233,7 +219,7 @@ template <class T> Result<void> Virtio_blk::transfer(uint32_t start, std::span<T
     auto slot = reserve();
     if (!slot)
       return std::unexpected(slot.error());
-    auto *data = ring->data[*slot];
+    auto *data = ring.data + chunk * *slot;
     size_t count = std::min(blocks.size(), chunk / block_size);
     unsigned bytes = count * block_size;
     // A reserved slot is private to the caller, including during both copies.

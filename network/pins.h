@@ -37,7 +37,6 @@ struct Pin_service : L4::Epiface_t<Pin_service, Pins> {
         if (name.text[sizeof(name.text)-1] || dest.text[sizeof(dest.text)-1]) return -EINVAL;
         if (op != 7 && !(rights & L4_CAP_FPAGE_W)) return -EPERM;
         if (op == 6) {
-            if (entries.size() >= 128) return -ENOSPC;
             return entries.emplace(name.text, value).second ? 0 : -EEXIST;
         }
         auto it = entries.find(name.text);

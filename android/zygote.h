@@ -8,8 +8,8 @@ namespace Capcomp {
 struct Zygote_command final : Stream_protocol {
     explicit Zygote_command(L4::Cap<App_issuer> cap) : issuer(cap) {}
     ~Zygote_command();
-    long send(Socket_pair::Ring const &ring, size_t size) override;
-    long receive(Socket_pair::Ring const &ring, size_t size) override;
+    long send(Socket_pair::Ring const &ring, unsigned char const *data, size_t size) override;
+    long receive(Socket_pair::Ring const &ring, unsigned char const *data, size_t size) override;
 
 private:
     long argument();

@@ -170,7 +170,7 @@ def main(pf2fs):
         subprocess.run(["mkfs.f2fs", "-f", disk], check=True, stdout=subprocess.DEVNULL)
         l4re(disk, "io-error")
         l4re(disk, "mount", cpus=2, readonly=True)
-        l4re(disk, "mount")
+        l4re(disk, "mount", cpus=6)
         l4re(disk, "create")
         l4re(disk, "reboot", cpus=1)
         check(disk)

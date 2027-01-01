@@ -51,12 +51,10 @@ Server_channel *find_server_channel(Binder_device &device, uint64_t label)
 {
     if (label < Channel_base || ((label - Channel_base) & 3))
         return nullptr;
-    uint64_t key = (label - Channel_base) >> 2;
-    size_t id = key % Server_channel::Max_channels;
-    if (id >= device.server_channels.size())
-        return nullptr;
-    auto *ch = device.server_channels[id].get();
-    return ch && ch->active && ch->generation == key / Server_channel::Max_channels ? ch : nullptr;
+    auto generation = (label - Channel_base) >> 2;
+    for (auto const &ch : device.server_channels)
+        if (ch && ch->active && ch->generation == generation) return ch.get();
+    return nullptr;
 }
 
 std::shared_ptr<Server_channel> find_server_channel_by_id(Binder_device &device, uint32_t id, uint32_t gen)
@@ -136,7 +134,7 @@ static bool handle_channel_setup(Binder_device &device, Message const &message, 
         }
     }
     if (slot_id == device.server_channels.size()) {
-        if (slot_id >= Server_channel::Max_channels)
+        if (slot_id >= UINT32_MAX)
             return false;
         device.server_channels.emplace_back();
     }
@@ -144,12 +142,14 @@ static bool handle_channel_setup(Binder_device &device, Message const &message, 
     device.server_channels[slot_id] = std::make_shared<Server_channel>();
     auto &ch = *device.server_channels[slot_id];
     ch.id = uint32_t(slot_id);
-    static uint32_t next_channel_gen = 1;
-    ch.generation = __atomic_fetch_add(&next_channel_gen, 1, __ATOMIC_RELAXED);
+    static uint64_t next_channel_gen = 1;
+    auto generation = __atomic_fetch_add(&next_channel_gen, 1, __ATOMIC_RELAXED);
+    if (generation > UINT32_MAX) return false;
+    ch.generation = generation;
     ch.client_pid = cred->pid;
     ch.client_cpu = uint32_t(message.words[0]);
     ch.credential_label = cred->label;
-    uint64_t ch_label = Channel_base + 4ULL * (uint64_t(ch.generation) * Server_channel::Max_channels + slot_id);
+    uint64_t ch_label = Channel_base + 4ULL * generation;
     if (make_gate(device, ch.gate, ch_label, false) < 0)
         return false;
     ch.reply_gate = std::move(reply_gate);
@@ -247,16 +247,16 @@ static bool handle_channel_bind_node(Binder_device &device, Message const &messa
     for (auto const &other : device.server_channels)
         if (other && other.get() != ch && other->active && bound_to(*other, node_label))
             return false;
-    uint32_t slot = ch->bound_count;
-    for (uint32_t i = 0; i < ch->bound_count; ++i)
+    uint32_t slot = ch->bound_nodes.size();
+    for (uint32_t i = 0; i < ch->bound_nodes.size(); ++i)
         if (ch->bound_nodes[i] == node_label) {
             slot = i;
             break;
         }
-    if (slot == ch->bound_count) {
-        if (ch->bound_count >= Server_channel::Max_bound_nodes)
+    if (slot == ch->bound_nodes.size()) {
+        if (ch->bound_nodes.size() >= UINT32_MAX)
             return false;
-        ch->bound_nodes[ch->bound_count++] = node_label;
+        ch->bound_nodes.push_back(node_label);
     }
     out.tag = l4_msgtag(0, 1, 0, 0);
     out.words[0] = slot;
@@ -297,9 +297,9 @@ static bool handle_channel_bind_object(Binder_device &device, Message const &mes
     auto *ref = device.objects.reference(handle);
     if (!ref || !ref->has_strong())
         return false;
-    uint32_t slot = ch->bound_import_count;
+    uint32_t slot = ch->bound_imports.size();
     uint32_t reusable = UINT32_MAX;
-    for (uint32_t i = 0; i < ch->bound_import_count; ++i) {
+    for (uint32_t i = 0; i < ch->bound_imports.size(); ++i) {
         auto const &b = ch->bound_imports[i];
         if (b.handle == handle && b.generation == ref->generation && b.owner == ref->owner) {
             slot = i;
@@ -309,11 +309,11 @@ static bool handle_channel_bind_object(Binder_device &device, Message const &mes
         if (reusable == UINT32_MAX && (!r || !r->has_strong() || r->generation != b.generation || r->owner != b.owner))
             reusable = i;
     }
-    if (slot == ch->bound_import_count) {
+    if (slot == ch->bound_imports.size()) {
         if (reusable != UINT32_MAX)
             slot = reusable;
-        else if (ch->bound_import_count < Server_channel::Max_bound_imports)
-            slot = ch->bound_import_count++;
+        else if (ch->bound_imports.size() < Fast_meta::Slot_count)
+            ch->bound_imports.emplace_back();
         else
             return false;
     }
@@ -324,7 +324,7 @@ static bool handle_channel_bind_object(Binder_device &device, Message const &mes
     return true;
 }
 
-static bool handle_channel_bind_fd(Process_state &process, Binder_device &device, Message const &message, Reply_out &out)
+static bool handle_channel_bind_fd(Binder_device &device, Message const &message, Reply_out &out)
 {
     out.wake = false;
     unsigned wc = l4_msgtag_words(message.tag);
@@ -339,15 +339,7 @@ static bool handle_channel_bind_fd(Process_state &process, Binder_device &device
     if (!ch || message.words[0] > ch->bound_fds.size())
         return false;
     uint32_t slot = message.words[0];
-    if (slot == ch->bound_fds.size() && slot >= Server_channel::Base_fds) {
-        // 新規登録時だけ集計する。チャネル解放・再利用時に別のカウンタを保つ必要はない。
-        size_t used = 0;
-        for (auto const &other : device.server_channels)
-            if (other && other->bound_fds.size() > Server_channel::Base_fds)
-                used += other->bound_fds.size() - Server_channel::Base_fds;
-        if (used >= Server_channel::Extra_fds)
-            return false;
-    }
+    if (slot >= Fast_meta::Slot_count) return false;
     auto const *fd_words = message.words.data() + 1;
     if ((fd_words[0] & 0xff) != unsigned(File_object::Kind::Memfd))
         return false;
@@ -359,7 +351,7 @@ static bool handle_channel_bind_fd(Process_state &process, Binder_device &device
             return false;
     Transferred_fds files;
     Files_guard descriptors_guard;
-    if (decode_fds(fd_words, 1, device.objects.slots, 1, process.family, files,
+    if (decode_fds(fd_words, 1, device.objects.slots, 1, files,
                    Fd_transport::Delegated, device.objects.owner) < 0 || files.size() != 1)
         return false;
     if (slot == ch->bound_fds.size())
@@ -412,7 +404,7 @@ bool receive_channel_control(Process_state &process, Binder_device &device, Mess
     case Channel_bind_object_protocol:
         return handle_channel_bind_object(device, message, out);
     case Channel_bind_fd_protocol:
-        return handle_channel_bind_fd(process, device, message, out);
+        return handle_channel_bind_fd(device, message, out);
     case Channel_rebind_protocol:
         return handle_channel_rebind(device, message, out);
     default:
@@ -503,8 +495,6 @@ std::shared_ptr<Client_channel> get_or_setup_channel(
     state.channels.erase(std::remove_if(state.channels.begin(), state.channels.end(), [&](auto const &c) {
         return c->broken || (c->owner == owner && c->credential == credential.cap());
     }), state.channels.end());
-    if (state.channels.size() >= 16)
-        state.channels.erase(state.channels.begin());
     state.channels.push_back(ch);
     return ch;
 }
@@ -605,7 +595,7 @@ bool ensure_channel_bound_node(Binder_device &device, Client_channel &ch, Gate &
         slot = ok ? uint32_t(mr[0]) : UINT32_MAX;
         lock_state();
     }
-    if (!ok || slot >= Server_channel::Max_bound_nodes || !recheck_target(device, handle, ch.owner, target))
+    if (!ok || slot >= UINT32_MAX || !recheck_target(device, handle, ch.owner, target))
         return false;
     ch.bound_nodes.erase(std::remove_if(ch.bound_nodes.begin(), ch.bound_nodes.end(), [&](auto const &b) {
         return b.handle == handle;
@@ -657,7 +647,7 @@ bool ensure_channel_bound_object(Binder_device &device, Client_channel &ch, Gate
         --device.objects.publishing;
         device.refresh(device.notices);
     }
-    if (!ok || slot >= Server_channel::Max_bound_imports || !recheck_target(device, handle, ch.owner, target))
+    if (!ok || slot >= Fast_meta::Slot_count || !recheck_target(device, handle, ch.owner, target))
         return false;
     ch.bound_exports.erase(std::remove_if(ch.bound_exports.begin(), ch.bound_exports.end(), [&](auto const &b) {
         return b.node_label == node_label || b.slot == slot;
@@ -704,7 +694,7 @@ bool ensure_channel_bound_fd(Thread_state &thread, Binder_device &device, Client
         if (!locked && reuse_slot == ch.bound_fds.size())
             reuse_slot = i;
     }
-    if (reuse_slot >= Server_channel::Max_bound_fds)
+    if (reuse_slot >= Fast_meta::Slot_count)
         return false;
 
     l4_umword_t fd_words[Fd_words];

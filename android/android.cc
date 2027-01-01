@@ -48,8 +48,8 @@ Guest_setup &android_setup()
 
 __attribute__((constructor)) static void load_android()
 {
-    android_setup().restore_file = [](l4_cap_idx_t cap, std::string const *directory) {
-        return directory ? restore_cgroup_directory(*directory) : restore_map(cap);
+    android_setup().restore_file = [](L4Re::Util::Unique_cap<void> cap, std::string const *directory) {
+        return directory ? restore_cgroup_directory(*directory) : restore_map(std::move(cap));
     };
     android_setup().stat = android_stat;
     android_setup().proc_text = cgroup_membership;

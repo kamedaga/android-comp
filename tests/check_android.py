@@ -20,6 +20,7 @@ try:
                  "PASS: private tmpfs, user symlink and CE/DE mounts.",
                  "PASS: saved IDs and suspend capability.",
                  "PASS: Launcher reaped failed fork.",
+                 "PASS: external PID allocation, retry and retirement.",
                  "PASS: app thread shares identity without process creation.",
                  "PASS: Launcher credentials on Binder RPC.",
                  "PASS: Binder RAM file delegation and failed reply recovery.",

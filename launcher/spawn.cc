@@ -56,8 +56,10 @@ int enable_spawn(lua_State *l)
         server->owner = 0;
         root->delegate_uid = delegate_uid;
         root->delegate = std::move(server);
-    } else
+    } else {
+        std::lock_guard<std::mutex> guard(registry_lock);
         root = std::move(server);
+    }
     return 0;
 }
 
@@ -219,11 +221,15 @@ l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &repl
 {
     if (!pid || pid > INT32_MAX || !next_owner)
         return -L4_EINVAL;
-    for (auto const &entry : principals)
-        if (entry.second->identity.pid == pid)
-            return -L4_EINVAL;
-
-    if (!owner) return -L4_EPERM;
+    {
+        std::lock_guard<std::mutex> guard(registry_lock);
+        auto parent = principals.find(owner);
+        if (parent == principals.end()) return -L4_EPERM;
+        auto &ids = parent->second->ids;
+        auto reservation = ids.find(pid);
+        if (reservation == ids.end() || reservation->second != Capcomp::Id_kind::Task)
+            return -L4_EPERM;
+    }
     bool delegating = delegate && issuer.ticket && issuer.uid == delegate_uid;
     if (delegating && delegate->owner) return -L4_EBUSY;
     auto app = this->profile();
@@ -242,6 +248,8 @@ l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &repl
     reply = {};
     if (app) {
         reply.inherit_suspend = app->properties.get().is_valid();
+        // 同じ UID のアプリには付与しない。初回の system_server 用プロファイルだけ。
+        reply.signal_manager = !requested && !booted && app->properties.get().is_valid();
         if (requested) entry->app_name = issuer.app;
         std::strcpy(entry->identity.context, app->context.c_str());
         long error = entry->install_app(reply, *app, *this);
@@ -278,6 +286,8 @@ l4_ret_t Spawn_server::op_spawn(Spawner::Rights, unsigned pid, Spawn_reply &repl
         system_memory = std::move(entry->memory);
     booted = true;
     std::lock_guard<std::mutex> guard(registry_lock);
+    // 子の登録まで予約を保持し、途中失敗は生成元の retire_id で戻す。
+    principals.at(owner)->ids.erase(pid);
     entry->group = principals.at(owner)->group;
     principals.emplace(child, std::move(entry));
     printf("[launcher] spawn parent=%u owner=%u pid=%u\n", owner, child, pid);

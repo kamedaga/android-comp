@@ -12,6 +12,8 @@ try:
     for line in ("[launcher] reserved request=", "[launcher] approved owner=",
                  "uid=1000 context=u:r:system_server:s0", "uid=1000 context=u:r:platform_app:s0",
                  "PASS: independent app CoW budgets.",
+                 "PASS: Launcher signal grants for equal UIDs.",
+                 "PASS: read-only process snapshots and remote profile targets.",
                  "PASS: cross-task profile and priority.", "PASS: fixed child grants.", "PASS: separate grants for same UID."):
         require(line in output, "Missing " + line)
         print(line)

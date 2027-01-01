@@ -61,7 +61,7 @@ void configure_launcher(Thread_state &thread, Environment *environment)
     thread.nice = initial_nice;
     thread.scheduling_group = initial_groups;
     if (zygote) {
-        process.files->limit = Max_fds;
+        process.files->limit = 32768;
         for (int i = 0; i < 3; ++i) {
             auto fd = process.files->get(i);
             fd->object = std::make_shared<File_object>();

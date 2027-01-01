@@ -13,6 +13,7 @@ if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
 fi
 PYTHONPATH="$cap/tests/l4re" python3 - "$out/images/l4re_capcomp_gpu.elf" <<'PY'
 from pathlib import Path
+import re
 import sys
 from check import capture, require
 log = capture(["qemu-system-x86_64", "-kernel", sys.argv[1], "-machine", "q35",
@@ -20,6 +21,9 @@ log = capture(["qemu-system-x86_64", "-kernel", sys.argv[1], "-machine", "q35",
                "-vga", "none", "-device", "virtio-gpu-gl-pci", "-display", "gtk,gl=on,show-cursor=on",
                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"],
               Path("build/gpu.log"), 30)
+counts = re.findall(r"GPU quota reached after (\d+) buffers, replacement succeeded", log)
+require(len(counts) == 3 and len(set(counts)) == 1, "GPU grant not recovered across exits")
 require("complete cases=1 failed=0" in log and "PASS: multi-pool" in log, "See build/gpu.log")
+print(f"PASS: GPU exhaustion and SIGKILL recovery (3 runs, {counts[0]} full buffers each)")
 print("PASS: multi-pool VirGL transfer and GEM mapping lifetime")
 PY

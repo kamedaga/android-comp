@@ -20,12 +20,6 @@ using namespace Virtio;
 // 一度に一要求だけ送り、完了後に同じ記述子とバッファを再利用する。
 struct Transport::Queue
 {
-  static constexpr unsigned count = 8;
-  struct Descriptor { uint64_t address; uint32_t size; uint16_t flags, next; };
-  struct Result { uint32_t id, size; };
-  alignas(16) Descriptor desc[count];
-  struct { uint16_t flags, index, ring[count]; } avail;
-  struct { uint16_t flags, index; Result ring[count]; } used;
   uint8_t request[Gpu_ipc::Command_bytes + 32], response[4096];
 };
 
@@ -47,7 +41,10 @@ Transport::Transport(unsigned buffer_bytes)
          pci.high_features, pci.low_features, virgl);
 
   // キューと転送領域を連続確保し、後者だけをリソースの裏付けに使う。
-  auto queue_bytes = l4_round_page(sizeof(Queue));
+  cfg.select = 0;
+  require(cfg.size >= 2 && !cfg.enable, "Invalid control queue");
+  ring.layout(cfg.size);
+  auto queue_bytes = l4_round_page(ring.payload + sizeof(Queue));
   dma = L4Re::chkcap(L4Re::Util::make_unique_cap<L4Re::Dma_space>());
   chksys(env->user_factory()->create(dma.get()), "Create DMA space");
   chksys(bus->assign_dma_domain(pci.domain, L4VBUS_DMAD_BIND | L4VBUS_DMAD_L4RE_DMA_SPACE,
@@ -63,13 +60,8 @@ Transport::Transport(unsigned buffer_bytes)
   base = map_dma(memory.get(), size);
   buffer_address = base + queue_bytes;
   buffer = reinterpret_cast<void *>(address + queue_bytes);
-  queue = new (reinterpret_cast<void *>(address)) Queue{};
-  cfg.select = 0;
-  require(cfg.size >= Queue::count && !cfg.enable, "Invalid control queue");
-  cfg.size = Queue::count;
-  set_address(cfg.desc, base + offsetof(Queue, desc));
-  set_address(cfg.driver, base + offsetof(Queue, avail));
-  set_address(cfg.device, base + offsetof(Queue, used));
+  ring.bind(cfg, address, base);
+  queue = new (reinterpret_cast<void *>(address + ring.payload)) Queue{};
   notify = pci.notification(cfg.notify_offset);
   cfg.enable = 1;
 
@@ -117,20 +109,20 @@ unsigned Transport::submit(void const *request, unsigned size, void *reply, unsi
   require(size <= sizeof q.request && capacity <= sizeof q.response, "Oversized command");
   memcpy(q.request, request, size);
   enum { Next = 1, Write = 2 };
-  q.desc[0] = {base + offsetof(Queue, request), size, Next, 1};
-  q.desc[1] = {base + offsetof(Queue, response), capacity, Write, 0};
-  unsigned slot = index % Queue::count;
-  q.avail.ring[slot] = 0;
+  ring.desc[0] = {base + ring.payload + offsetof(Queue, request), size, Next, 1};
+  ring.desc[1] = {base + ring.payload + offsetof(Queue, response), capacity, Write, 0};
+  unsigned slot = index % ring.depth;
+  ring.ids[slot] = 0;
   // DMA先から記述子、公開インデックス、通知の順で見えるようにする。
-  __atomic_store_n(&q.avail.index, ++index, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ring.avail->index, ++index, __ATOMIC_SEQ_CST);
   *notify = 0;
   // 遅延した割り込みでも起きるため、完了は常に used.index で判定する。
   // 処理中のクライアント以外の要求を受け取らないよう、GPU IRQ だけを待つ。
   auto deadline = l4_kip_clock(l4re_kip()) + 2000000;
-  while (__atomic_load_n(&q.used.index, __ATOMIC_ACQUIRE) != index) {
+  while (__atomic_load_n(&ring.used->index, __ATOMIC_ACQUIRE) != index) {
     auto now = l4_kip_clock(l4re_kip());
     if (now >= deadline) {
-      require(__atomic_load_n(&q.used.index, __ATOMIC_ACQUIRE) == index, "Control queue timeout");
+      require(__atomic_load_n(&ring.used->index, __ATOMIC_ACQUIRE) == index, "Control queue timeout");
       break;
     }
     auto timeout = l4_timeout(L4_IPC_TIMEOUT_NEVER, l4_timeout_from_us(deadline - now));
@@ -141,8 +133,8 @@ unsigned Transport::submit(void const *request, unsigned size, void *reply, unsi
     require(!error, "Receive GPU IRQ");
     acknowledge_irq();
   }
-  auto result = q.used.ring[slot];
-  require(!result.id && result.size <= capacity, "Invalid control response");
-  memcpy(reply, q.response, result.size);
-  return result.size;
+  auto result = ring.entries[slot];
+  require(!result.id && result.length <= capacity, "Invalid control response");
+  memcpy(reply, q.response, result.length);
+  return result.length;
 }

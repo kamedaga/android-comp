@@ -4,6 +4,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +92,30 @@ static void concurrent_map(int fd)
     CHECK(!pthread_barrier_destroy(&race.barrier));
 }
 
+static void killed_lock_owner(const char *path, int observer)
+{
+    int ready[2];
+    CHECK(!pipe(ready));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(!close(ready[0]));
+        int owner = open(path, O_RDWR);
+        CHECK(owner >= 0 && !flock(owner, LOCK_EX | LOCK_NB));
+        CHECK(write(ready[1], "R", 1) == 1);
+        for (;;) pause();
+    }
+    char byte;
+    CHECK(!close(ready[1]) && read(ready[0], &byte, 1) == 1);
+    CHECK(flock(observer, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN);
+    CHECK(!kill(child, SIGKILL));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(!flock(observer, LOCK_EX | LOCK_NB));
+    CHECK(!flock(observer, LOCK_UN));
+    CHECK(!close(ready[0]));
+}
+
 static void mapped_file(void)
 {
     const char *path = "/data/ipc/mapped";
@@ -97,6 +123,16 @@ static void mapped_file(void)
     CHECK(fd >= 0);
     char test[16] = {0};
     if (writing) {
+        killed_lock_owner(path, fd);
+        const size_t boundary = 64UL << 20;
+        const size_t length = boundary + 4096;
+        CHECK(!ftruncate(fd, length));
+        char *large = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        CHECK(large != MAP_FAILED);
+        large[boundary - 1] = 1;
+        large[boundary] = 2;
+        CHECK(large[boundary - 1] == 1 && large[boundary] == 2);
+        CHECK(!munmap(large, length));
         CHECK(ftruncate(fd, 4 * 4096) == 0);
         CHECK(fsetxattr(fd, "user.test", "first", 5, XATTR_CREATE) == 0);
         CHECK(setxattr(path, "user.test", "other", 5, XATTR_CREATE) < 0 && errno == EEXIST);

@@ -1,9 +1,9 @@
 #include "task_profiles.h"
 #include "../include/scheduling.h"
-#include "task.h"
 #include "execution.h"
+#include "local_dataspace.h"
 #include <charconv>
-#include <map>
+#include "id_table.h"
 #include "extension.h"
 #include <fcntl.h>
 #include <string_view>
@@ -31,39 +31,48 @@ uint32_t replace(uint32_t groups, Controller c, Group g)
     return (groups & ~(31U << shift)) | (unsigned(g) << shift);
 }
 
-// Zygote allocates non-reused IDs within one family. The launcher grants
-// system_server write access and maps the same table read-only in its apps.
-// Each controller has independent thread and process updates, ordered by seq.
-constexpr unsigned Limit = 32768;
-struct Target {
-    uint32_t thread[3], process[3], priority;
+// system_server だけが更新する。ID 再利用時に前の世代の設定を適用しない。
+struct alignas(64) Target {
+    uint64_t instance, thread[3], process[3], priority;
 };
-struct Profile_table {
-    Target targets[Limit];
-};
-static_assert(sizeof(Profile_table) == 896 * 1024);
+using Profile_table = Id_table<Target>;
+static_assert(Profile_table::Bytes == (256UL << 20) + 8192);
 std::unique_ptr<Local_dataspace> area;
 Profile_table *table;
 bool writer;
-uint32_t sequence;
-std::map<unsigned, uint32_t> observed;
+uint64_t sequence;
+
+Target read_target(Thread_state &thread, unsigned id)
+{
+    auto target = table->find(id);
+    if (!target) return {};
+    auto instance = published_process(thread, id).instance;
+    if (!instance || __atomic_load_n(&target->instance, __ATOMIC_ACQUIRE) != instance) return {};
+    Target result{};
+    for (unsigned c = 0; c < 3; ++c) {
+        result.thread[c] = __atomic_load_n(&target->thread[c], __ATOMIC_ACQUIRE);
+        result.process[c] = __atomic_load_n(&target->process[c], __ATOMIC_ACQUIRE);
+    }
+    result.priority = __atomic_load_n(&target->priority, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&target->instance, __ATOMIC_ACQUIRE) != instance) return {};
+    return result;
+}
 
 void sync_profile(Thread_state &t)
 {
-    if (table && !writer && t.tid < Limit && t.process->pid < Limit) {
-        auto &self = table->targets[t.tid];
-        auto &all = table->targets[t.process->pid];
-        auto &last = observed[t.tid];
-        unsigned latest = last;
+    if (table && !writer) {
+        auto self = read_target(t, t.tid);
+        auto all = t.tid == t.process->pid ? self : read_target(t, t.process->pid);
+        auto &last = t.scheduling_revision;
+        auto latest = last;
         for (auto c : {Cpu, Cpuset, Blkio}) {
-            auto v = std::max(__atomic_load_n(&self.thread[c], __ATOMIC_ACQUIRE),
-                              __atomic_load_n(&all.process[c], __ATOMIC_ACQUIRE));
+            auto v = std::max(self.thread[c], all.process[c]);
             if ((v >> 6) > last && (v & 63) < Count) {
                 t.scheduling_group = replace(t.scheduling_group, c, Group(v & 63));
                 latest = std::max(latest, v >> 6);
             }
         }
-        auto nice = __atomic_load_n(&self.priority, __ATOMIC_ACQUIRE);
+        auto nice = self.priority;
         if ((nice >> 6) > last && (nice & 63) < 40) {
             t.nice = int(nice & 63) - 20;
             latest = std::max(latest, nice >> 6);
@@ -73,17 +82,30 @@ void sync_profile(Thread_state &t)
     Scheduling::apply(t);
 }
 
-bool remote(Thread_state &t, unsigned id)
+long publish(Thread_state &t, unsigned id, bool all, unsigned controller, unsigned value)
 {
-    auto &family = t.process->family;
-    if (!writer || !family || !id || id >= Limit) return false;
-    // Zygote owns the family but has no reader mapping.
-    return id != family->control().processes[0].pid && family->active_id(id);
-}
-
-long publish(uint32_t &slot, unsigned value)
-{
-    if (sequence == (UINT32_MAX >> 6)) return -EOVERFLOW;
+    if (!writer || !table) return -ESRCH;
+    auto view = published_process(t, id);
+    if (view.kind == Process_view::Thread) {
+        auto process = published_process(t, view.parent);
+        if (process.kind != Process_view::Running) return -ESRCH;
+        if (all) {
+            id = view.parent;
+            view = process;
+        }
+    } else if (view.kind != Process_view::Running) return -ESRCH;
+    if (table->ensure(id, area->cap.get()) < 0) return -ENOMEM;
+    auto &target = table->at(id);
+    if (__atomic_load_n(&target.instance, __ATOMIC_ACQUIRE) != view.instance) {
+        __atomic_store_n(&target.instance, 0, __ATOMIC_RELEASE);
+        for (unsigned i = 0; i < 3; ++i) {
+            __atomic_store_n(&target.thread[i], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&target.process[i], 0, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&target.priority, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&target.instance, view.instance, __ATOMIC_RELEASE);
+    }
+    auto &slot = controller == 3 ? target.priority : (all ? target.process : target.thread)[controller];
     __atomic_store_n(&slot, (++sequence << 6) | value, __ATOMIC_RELEASE);
     return 0;
 }
@@ -166,10 +188,7 @@ struct Profile_file final : File_ops {
             found = true;
         }
         if (!found) {
-            if (!remote(t, id)) return -ESRCH;
-            auto &target = table->targets[id];
-            auto &slot = (all ? target.process : target.thread)[path.controller];
-            long result = publish(slot, path.group);
+            long result = publish(t, id, all, path.controller, path.group);
             if (result < 0) return result;
         }
         return r.rdx;
@@ -230,11 +249,8 @@ void initialize_profiles(Thread_state &t)
     if (!writer) cap = env->get_cap<L4Re::Dataspace>("profile_reader");
     if (!cap.is_valid()) return;
     area = std::make_unique<Local_dataspace>();
-    auto task = env->task();
-    if (!area->cap.is_valid() ||
-        l4_error(task->map(task, cap.fpage(writer ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R),
-                           area->cap.get().snd_base())) < 0 ||
-        area->attach(sizeof(Profile_table), writer ? L4Re::Rm::F::RW : L4Re::Rm::F::R) < 0)
+    if (area->copy_cap(cap, writer ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R) < 0 ||
+        area->attach_sparse(Profile_table::Bytes, writer ? L4Re::Rm::F::RW : L4Re::Rm::F::R) < 0)
         fail("Cannot map task profiles");
     table = reinterpret_cast<Profile_table *>(area->data);
 }
@@ -244,8 +260,8 @@ long profile_priority(Thread_state &t, Registers &r)
     long result = linux_syscall(t, r);
     if (r.rax == 141 && r.rdi) return result;
     auto id = uint32_t(r.rax == 141 ? r.rsi : r.rdi);
-    if (result == -ESRCH && r.rax == 141 && remote(t, id))
-        return publish(table->targets[id].priority, std::clamp(int(r.rdx), -20, 19) + 20);
+    if (result == -ESRCH && r.rax == 141)
+        return publish(t, id, false, 3, std::clamp(int(r.rdx), -20, 19) + 20);
     if (result < 0) return result;
     for (auto target : t.process->threads)
         if (!target->exited() && target->tid == (id ? id : t.tid))

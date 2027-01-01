@@ -194,8 +194,6 @@ static bool receive_watch(Binder_device &device, Message const &message, uint64_
         return !alive(item.get()) || l4_error(L4Re::Env::env()->task()->cap_equal(item.get(), gate.get())) > 0;
     }), list.end());
     if (l4_msgtag_label(message.tag) == Watch_protocol) {
-        if (list.size() >= 1024)
-            return false;
         list.push_back(std::move(gate));
     }
     return true;
@@ -322,7 +320,7 @@ static bool receive_message(Process_state &process, Fd_table &table, Binder_devi
     unsigned routes = (message.words[0] & ~Direct_reply) >> 32;
     if (!(data.flags & One_way)) {
         request.reply = take_gate(device, message, index++);
-        if (!request.reply.is_valid() || !routes || routes > Binder_max_items - 2)
+        if (!request.reply.is_valid() || !routes || message.item_count() < 2 || routes > message.item_count() - 2)
             return false;
         // 呼出経路のうち自Taskに戻ったgateだけがlocal IDになる。
         // 直近の呼出元から順に調べ、待機中の同じguest threadへ戻す。
@@ -407,13 +405,13 @@ static bool receive_frame(Process_state &process, Fd_table &files, Binder_device
             && l4_error(L4Re::Env::env()->task()->cap_equal(p.payload.get(), payload)) > 0;
     });
     if (it == pending.end()) {
-        if (!more || message.words[0] || pending.size() >= 8) return false;
+        if (!more || message.words[0]) return false;
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
         pending.push_back({message.label, now.tv_sec + 10, std::move(slots[count - 1]), {}, {}});
         it = pending.end() - 1;
     }
-    if ((more && message.words[0] != it->slots.size()) || it->slots.size() + count > Binder_max_items) {
+    if ((more && message.words[0] != it->slots.size()) || count > it->slots.max_size() - it->slots.size()) {
         pending.erase(it);
         return false;
     }

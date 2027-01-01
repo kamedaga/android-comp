@@ -1,6 +1,8 @@
 #pragma once
 
-#include "virtio_pci.h"
+#include "split_ring.h"
+#include <memory>
+#include <l4/l4virtio/virtio_block.h>
 #include <pf2fs/filesystem.hpp>
 #include <condition_variable>
 #include <mutex>
@@ -21,8 +23,12 @@ public:
   pf2fs::Result<void> flush() const override;
 
 private:
-  static constexpr unsigned slots = 8;
-  struct Ring;
+  unsigned slots;
+  struct Ring : Virtio::Split_ring {
+    l4virtio_block_header_t *header;
+    uint8_t *status, *data;
+    size_t status_offset, data_offset;
+  };
   enum State { Free, Reserved, Pending, Completed };
   struct Slot {
     State state = Free;
@@ -34,14 +40,14 @@ private:
   L4Re::Util::Unique_cap<L4Re::Dataspace> memory;
   L4Re::Util::Unique_cap<L4::Icu> icu;
   Virtio::Pci_irq irq;
-  Ring *ring;
+  Ring ring;
   L4Re::Dma_space::Dma_addr base;
   uint64_t capacity;
   bool read_only;
   volatile uint16_t *notify;
   mutable std::mutex mutex;
   mutable std::condition_variable available;
-  mutable Slot requests[slots];
+  std::unique_ptr<Slot[]> requests;
   mutable bool failed = false;
   mutable uint16_t sent = 0;
   uint16_t seen = 0;

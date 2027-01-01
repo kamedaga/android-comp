@@ -117,8 +117,8 @@ long xtables_option(Thread_state &thread, Registers const &r, bool ipv6)
     if (!page.data) {
         auto env = L4Re::Env::env();
         auto cap = env->get_cap<L4Re::Dataspace>("xtables");
-        if (!cap.is_valid() || l4_error(env->task()->map(env->task(), cap.fpage(L4_CAP_FPAGE_RW),
-                page.cap.get().snd_base())) < 0 || page.attach(Bytes, L4Re::Rm::F::RW) < 0) return -EACCES;
+        if (page.copy_cap(cap, L4_CAP_FPAGE_RW) < 0
+            || page.attach(Bytes, L4Re::Rm::F::RW) < 0) return -EACCES;
     }
     auto &table = reinterpret_cast<Table *>(page.data)[i + (ipv6 ? 5 : 0)];
     if (!table.info.count) initialize(table, i, ipv6);

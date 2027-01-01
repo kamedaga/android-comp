@@ -26,10 +26,10 @@ long Bpf_map::fork_cap(unsigned flags, File_cap &cap) const
     return 0;
 }
 
-std::shared_ptr<File_ops> restore_map(l4_cap_idx_t slot)
+std::shared_ptr<File_ops> restore_map(L4Re::Util::Unique_cap<void> slot)
 {
     auto map = std::make_shared<Bpf_map>();
-    map->gate = L4Re::Util::Unique_cap<Map_gate>(L4::Cap<Map_gate>(slot));
+    map->gate = L4Re::Util::Unique_cap<Map_gate>(L4::Cap<Map_gate>(slot.release().cap()));
     unsigned writable;
     if (map->gate->info(map->info, writable) < 0 || map->info.keys > sizeof(Map_bytes)
         || map->info.values > sizeof(Map_bytes)) return {};
@@ -382,12 +382,17 @@ static long create_map(Thread_state &thread, uint8_t const *bytes, unsigned size
     memcpy(&a, bytes, std::min<size_t>(size, sizeof(a)));
     if (a.type != 2 || a.flags) return -EOPNOTSUPP;
     if (a.keys != 4 || !a.values || a.values > sizeof(Map_bytes) || !a.limit) return -EINVAL;
-    if (a.limit > 4096 || a.limit * sizeof(Map_bytes) > thread.process->memlock[0])
-        return -ENOMEM;
+    auto memory = thread.process->address_space->memory;
+    if (!memory.is_valid()) return -EACCES;
+    size_t stride = (a.values + 7u) & ~7u;
+    size_t bytes_needed = l4_round_page(stride * a.limit);
+    if (bytes_needed > thread.process->memlock[0]) return -ENOMEM;
     static unsigned id = 0x80000000;
     auto map = std::make_shared<Bpf_map>();
     map->info = {a.type, id++, a.keys, a.values, a.limit, 0};
-    map->array.resize(a.limit);
+    map->stride = stride;
+    map->array = std::make_unique<Local_dataspace>();
+    if (map->array->allocate(bytes_needed, memory) < 0) return -ENOMEM;
     return install(thread, map, 0);
 }
 
@@ -443,7 +448,7 @@ long bpf_call(Thread_state &thread, Registers const &r)
     }
     unsigned index = 0;
     memcpy(&index, key.data, sizeof(index));
-    if (!map->array.empty()) {
+    if (map->array) {
         if (cmd == Delete) return -EINVAL;
         if (cmd != Next && index >= map->info.limit) return cmd == Update ? -E2BIG : -ENOENT;
     }
@@ -454,10 +459,10 @@ long bpf_call(Thread_state &thread, Registers const &r)
     if (cmd == Update) {
         if (!Guest_access(space).copy_in(value.data, attr.value, map->info.values))
             return -EFAULT;
-        if (!map->array.empty()) {
+        if (map->array) {
             if (attr.flags > 2) return -EINVAL;
             if (attr.flags == 1) return -EEXIST;
-            map->array[index] = value;
+            memcpy(map->array->data + index * map->stride, value.data, map->info.values);
             return 0;
         }
         State_release unlock;
@@ -467,12 +472,12 @@ long bpf_call(Thread_state &thread, Registers const &r)
     unsigned length = cmd == Next ? map->info.keys : map->info.values;
     if (!space.writable(attr.value, length))
         return -EFAULT;
-    if (!map->array.empty()) {
+    if (map->array) {
         if (cmd == Next) {
             index = !attr.key || index >= map->info.limit ? 0 : index + 1;
             if (index == map->info.limit) return -ENOENT;
             memcpy(value.data, &index, sizeof(index));
-        } else value = map->array[index];
+        } else memcpy(value.data, map->array->data + index * map->stride, length);
         return Guest_access(space).copy_out(attr.value, value.data, length) ? 0 : -EFAULT;
     }
     long result;
@@ -498,7 +503,7 @@ long bpf_fcntl(Thread_state &thread, Registers &r)
         return -EINVAL;
     if (lock.l_type != F_UNLCK && lock.l_type != F_WRLCK && lock.l_type != F_RDLCK)
         return -EINVAL;
-    for (unsigned i = 0; i < thread.files->entries().size(); ++i) {
+    for (unsigned i = thread.files->next_open(); i < Nr_open; i = thread.files->next_open(i + 1)) {
         auto other = thread.files->get(i);
         if (!other || other == file) continue;
         auto peer = map_of(*other);

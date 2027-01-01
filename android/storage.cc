@@ -166,9 +166,19 @@ struct Connection {
 // workers, while dup shares the original channel, handle and position.
 long connection(std::shared_ptr<Connection> &out)
 {
-    static std::shared_ptr<Connection> pool[Max_channels];
+    static std::vector<std::shared_ptr<Connection>> pool;
     static unsigned next;
-    unsigned index = app_channel().is_valid() ? 0 : next++ % Max_channels;
+    if (pool.empty()) {
+        unsigned count = 1;
+        // Restricted applications receive only their own channel, never the factory.
+        if (!app_channel().is_valid()) {
+            long error = storage_factory()->worker_count(count);
+            if (error < 0) return error;
+            if (!count) return -EIO;
+        }
+        pool.resize(count);
+    }
+    unsigned index = next++ % pool.size();
     if (!pool[index]) {
         auto link = std::make_shared<Connection>();
         long error = link->connect(index);
@@ -229,7 +239,8 @@ struct Mapped_file final : File_mapping {
 struct Inherited_view final : File_mapping {
     L4Re::Util::Unique_cap<Shared_view> gate;
 
-    explicit Inherited_view(l4_cap_idx_t cap) : gate(L4::Cap<Shared_view>(cap)) {}
+    explicit Inherited_view(L4Re::Util::Unique_cap<void> cap)
+        : gate(L4::Cap<Shared_view>(cap.release().cap())) {}
     ~Inherited_view() { gate->sync(1); }
     uint32_t shared_protocol() const override { return File_protocol; }
     long sync() override { return gate->sync(0); }
@@ -241,9 +252,9 @@ struct Inherited_view final : File_mapping {
     }
 };
 
-long restore_storage_mapping(Memory_backing &backing, l4_cap_idx_t slot)
+long restore_storage_mapping(Memory_backing &backing, L4Re::Util::Unique_cap<void> slot)
 {
-    auto view = std::make_shared<Inherited_view>(slot);
+    auto view = std::make_shared<Inherited_view>(std::move(slot));
     backing.cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
     if (!backing.cap.is_valid()) return -ENOMEM;
     L4::Ipc::Snd_fpage item;
@@ -406,14 +417,13 @@ long Remote::map(Thread_state &thread, Map_request request)
     if ((flags & PF_X) && (shared || (flags & PF_W))) return -EACCES;
     bool writable = (open_flags & 3) == O_RDWR;
     if ((open_flags & 3) == O_WRONLY || (shared && !writable && (flags & PF_W))) return -EACCES;
-    if (size > 64 * 1024 * 1024 || offset > INT64_MAX - size) return -ENOMEM;
+    if (size > INT64_MAX || offset > INT64_MAX - size) return -ENOMEM;
     auto &space = *thread.process->address_space;
     if (space.arena(address, size).reserve() < 0) return -ENOMEM;
     unsigned rights = shared ? unsigned(Map_shared) : 0;
     if (shared && writable) rights |= Write;
     std::vector<Guest_mapping> parts;
     for (size_t done = 0; done < size;) {
-        if (parts.size() >= Max_mappings) return -ENOMEM;
         auto backing = std::make_shared<Memory_backing>();
         backing->cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
         if (!backing->cap.is_valid()) return -ENOMEM;
@@ -422,7 +432,8 @@ long Remote::map(Thread_state &thread, Map_request request)
         long error;
         {
             State_release release;
-            error = link->gate->mapping(handle, offset + done, size - done, rights, region,
+            error = link->gate->mapping(handle, offset + done,
+                                        std::min<size_t>(size - done, Region_bytes), rights, region,
                                         L4::Ipc::Small_buf(backing->cap.get().cap()), item);
         }
         if (error < 0 || !item.cap_received()) return error < 0 ? error : -EIO;
@@ -502,6 +513,7 @@ long Remote::transfer(Thread_state &thread, Registers const &r)
 
     Connection::Lock lock(*link);
     Position_lock offset_lock(*file);
+    if (!offset_lock) return -EAGAIN;
     auto &position = file->position();
     Request request{};
     request.op = writing ? Op::Write : Op::Read;
@@ -536,6 +548,7 @@ long Remote::seek(File_description &file, Registers const &r)
 {
     Connection::Lock lock(*link);
     Position_lock offset_lock(file);
+    if (!offset_lock) return -EAGAIN;
     auto &position = file.position();
     uint64_t base;
     switch (int(r.rdx)) {
@@ -563,6 +576,7 @@ long Remote::list(File_description &file, Address_space &space, Registers const 
     if (!S_ISDIR(mode_bits)) return -ENOTDIR;
     Connection::Lock lock(*link);
     Position_lock offset_lock(file);
+    if (!offset_lock) return -EAGAIN;
     auto &position = file.position();
     Request request{};
     request.op = Op::List;

@@ -9,9 +9,6 @@ namespace {
 constexpr uint64_t Node_base = 0x424e4f4400000000ULL;
 // 各デバイスのロックは独立しているが、ゲートのラベルはタスク全体で一意にする。
 std::atomic<uint64_t> next_node{Node_base};
-// 複数アプリのウィンドウとサービスを同時に保持する。表は使用した分だけ伸ばす。
-constexpr size_t Max_handles = 4096;
-
 constexpr uint32_t Br_increfs = 0x80107207, Br_acquire = 0x80107208;
 constexpr uint32_t Br_release = 0x80107209, Br_decrefs = 0x8010720a;
 
@@ -182,8 +179,6 @@ long Binder_objects::export_object(Binder_flat_object &object, std::vector<L4::C
             return node.pointer == object.pointer;
         });
         if (found == nodes.end()) {
-            if (nodes.size() >= Max_handles)
-                return -ENOSPC;
             auto label = next_node.load(std::memory_order_relaxed);
             do {
                 if (label > UINT64_MAX - 8)
@@ -284,7 +279,7 @@ long Binder_objects::import_object(Binder_flat_object &object, l4_umword_t const
         handle = 0;
         while (handle < refs.size() && refs[handle].has_weak())
             ++handle;
-        if (handle >= Max_handles)
+        if (handle >= UINT32_MAX)
             return -ENOSPC;
         if (handle == refs.size())
             refs.emplace_back();

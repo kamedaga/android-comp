@@ -1,4 +1,5 @@
 #pragma once
+#include "../capcomp/include/process_ids.h"
 #include <cstring>
 #include <l4/sys/capability>
 #include <l4/sys/cxx/ipc_iface>
@@ -32,7 +33,10 @@ struct Launcher : L4::Kobject_t<Launcher, L4::Kobject, 0x5a68> {
                                    Group_path &reply, unsigned &flags));
     L4_INLINE_RPC(l4_ret_t, hook, (unsigned command, Group_path const &path, unsigned type,
                                   unsigned id, unsigned &result));
-    using Rpcs = L4::Typeid::Rpcs<identify_t, outgoing_t, incoming_t, specialize_t, self_t, group_t, hook_t>;
+    L4_INLINE_RPC(l4_ret_t, allocate_id, (Id_kind kind, unsigned &id));
+    L4_INLINE_RPC(l4_ret_t, retire_id, (unsigned id));
+    using Rpcs = L4::Typeid::Rpcs<identify_t, outgoing_t, incoming_t, specialize_t, self_t, group_t, hook_t,
+                                 allocate_id_t, retire_id_t>;
 };
 
 // system_serverの起動要求と親Zygoteの応答を照合する。子のLauncher窓口からは呼べない。
@@ -44,7 +48,9 @@ struct App_issuer : L4::Kobject_t<App_issuer, L4::Kobject, 0x5a6a> {
 
 // Launcher が子へ直接配置した初期オブジェクト。親に返すのは名前だけ。
 struct Spawn_reply {
-    unsigned owner, uid, inherit_suspend, count;
+    unsigned owner, uid;
+    uint16_t inherit_suspend, signal_manager;
+    unsigned count;
     struct Entry { char name[16]; } caps[27];
 
     // Native_task の標準 allocator と同じスロットを使い、他の名前は標準領域の後に置く。

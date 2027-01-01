@@ -5,7 +5,8 @@
 #include <cstdint>
 
 namespace Storage {
-constexpr unsigned Max_channels = 4;
+// One mapping may span several dataspaces. Bound each server allocation.
+constexpr unsigned Region_bytes = 64U << 20;
 constexpr unsigned Buffer_size = 128 * 1024;
 constexpr unsigned Path_size = 256;
 
@@ -72,7 +73,8 @@ struct Factory : L4::Kobject_t<Factory, L4::Kobject, 0x5a78> {
     L4_INLINE_RPC(l4_ret_t, connect, (L4::Ipc::Small_buf slot, L4::Ipc::Snd_fpage &gate));
     L4_INLINE_RPC(l4_ret_t, restrict_to, (Scope const &scope, L4::Ipc::Small_buf slot,
                                          L4::Ipc::Snd_fpage &gate));
-    using Rpcs = L4::Typeid::Rpcs<worker_t, connect_t, restrict_to_t>;
+    L4_INLINE_RPC(l4_ret_t, worker_count, (unsigned &count));
+    using Rpcs = L4::Typeid::Rpcs<worker_t, connect_t, restrict_to_t, worker_count_t>;
 };
 // A token names one open description. Redeeming it creates a private
 // channel, so concurrent clients never reuse each other's transfer buffers.

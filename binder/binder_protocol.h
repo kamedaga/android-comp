@@ -30,9 +30,10 @@ constexpr uint64_t Fast_has_meta = 1ULL << 61;
 constexpr uint32_t Fast_retry_code = 0xffffffffU;
 constexpr size_t Max_fast_meta = 4;
 
-// 1オブジェクトを1ワードで渡す。下位からoffset 32、種別 4、slot 8、世代 20ビット。
+// 1オブジェクトを1ワードで渡す。高速経路の本文は64 KiB以下。offset 16、種別 1、slot 27、世代 20ビット。
 struct Fast_meta {
     enum Kind : uint32_t { Object = 0, Fd = 1 };
+    static constexpr uint32_t Slot_count = 1U << 27;
     static constexpr uint32_t Generation_mask = (1U << 20) - 1;
 
     uint32_t offset;
@@ -42,12 +43,12 @@ struct Fast_meta {
 
     static constexpr Fast_meta decode(uint64_t word)
     {
-        return {uint32_t(word), Kind((word >> 32) & 0xf), uint32_t((word >> 36) & 0xff), uint32_t(word >> 44)};
+        return {uint16_t(word), Kind((word >> 16) & 1), uint32_t((word >> 17) & (Slot_count - 1)), uint32_t(word >> 44)};
     }
 
     static constexpr uint64_t encode(uint32_t offset, Kind kind, uint32_t slot, uint32_t generation = 0)
     {
-        return offset | (uint64_t(kind) << 32) | (uint64_t(slot) << 36)
+        return offset | (uint64_t(kind) << 16) | (uint64_t(slot) << 17)
              | (uint64_t(generation & Generation_mask) << 44);
     }
 };
@@ -57,8 +58,6 @@ constexpr uint64_t Direct_reply = 1ULL << 63;
 constexpr uint64_t Wake_label = 0x4252504c00000000ULL;
 constexpr uint64_t Continued = 1ULL << 62;
 constexpr uint64_t External_data = 1ULL << 63;
-// Binder は分割 IPC を使えるため単一メッセージの FD 上限とは分ける。
-constexpr size_t Binder_max_fds = 16;
 constexpr unsigned Context_label = 4;
 constexpr uint64_t Credential_base = 0x42494e4400000000ULL;
 
@@ -67,10 +66,9 @@ inline unsigned payload_words(size_t bytes)
     return (bytes + sizeof(l4_umword_t) - 1) / sizeof(l4_umword_t);
 }
 
-// fdの個数はParcelを読んだ後に分かるため、複製前に必要な最大領域を予約する。
-inline size_t external_bytes(size_t size, size_t count)
+inline size_t external_bytes(size_t size, size_t count, size_t fds)
 {
-    auto words = payload_words(size) + count + Fd_words * Binder_max_fds;
+    auto words = payload_words(size) + count + Fd_words * fds;
     return (words * sizeof(l4_umword_t) + Page_size - 1) & ~(Page_size - 1);
 }
 
@@ -126,9 +124,9 @@ struct Message {
     {
         unsigned wc = l4_msgtag_words(tag), items = l4_msgtag_items(tag);
         if (l4_msgtag_has_error(tag) || (!extended() && !plain())
-            || wc < header() || wc + 2 * items > words.size() || items > Max_transfer_caps || total_items() > Binder_max_items
-            || size() > Buffer_limit || (external() && !size()) || count() > Binder_max_objects
-            || fd_count() > Binder_max_fds || (fd_count() && !count())
+            || wc < header() || wc + 2 * items > words.size() || items > Max_transfer_caps
+            || size() > Buffer_limit || (external() && !size()) || count() > size() / sizeof(Flat_object)
+            || fd_count() > size() / sizeof(uint32_t) || (fd_count() && !count())
             || (staged() && (!size() || size() > Transfer_cache::Limit || (words[1] & Clear_buf)))
             || wc != header() + (external() || staged() ? 0 : body_words())
             || (words[1] & ~uint64_t(Transaction_flags | Priority_mask))
@@ -149,7 +147,7 @@ struct Message {
             return false;
         Local_dataspace source;
         source.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(objects.slots[index].release().cap()));
-        size_t bytes = external_bytes(size(), count());
+        size_t bytes = external_bytes(size(), count(), fd_count());
         L4Re::Dataspace::Stats stats{};
         if (source.cap->info(&stats) < 0 || stats.size != bytes || source.attach(bytes, L4Re::Rm::F::R) < 0)
             return false;

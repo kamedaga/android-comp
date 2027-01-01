@@ -82,11 +82,11 @@ long Zygote_command::argument()
     return result;
 }
 
-long Zygote_command::send(Socket_pair::Ring const &ring, size_t size)
+long Zygote_command::send(Socket_pair::Ring const &ring, unsigned char const *data, size_t size)
 {
     for (size_t i = 0; i < size; ++i) {
         if (ticket) return -EBUSY;
-        char ch = ring.data[(ring.written + i) % Socket_pair::Capacity];
+        char ch = data[ring.offset(ring.written + i)];
         if (ch == '\n') {
             long result = argument();
             line.clear();
@@ -97,12 +97,12 @@ long Zygote_command::send(Socket_pair::Ring const &ring, size_t size)
     return 0;
 }
 
-long Zygote_command::receive(Socket_pair::Ring const &ring, size_t size)
+long Zygote_command::receive(Socket_pair::Ring const &ring, unsigned char const *data, size_t size)
 {
     if (!ticket) return 0;
     // JavaのDataOutputStreamが書くbig endianのPIDとwrapperフラグ。
     for (size_t i = 0; i < size; ++i) {
-        unsigned byte = ring.data[(ring.read + i) % Socket_pair::Capacity];
+        unsigned byte = data[ring.offset(ring.read + i)];
         if (received++ < 4) {
             pid = (pid << 8) | byte;
             continue;

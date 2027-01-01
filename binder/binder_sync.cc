@@ -128,7 +128,7 @@ static Fast_sync_status handle_fast_sync_words(Process_state &process, Fd_table 
             kinds[i] = kind;
             slots[i] = slot;
             if (kind == Fast_meta::Object) {
-                if (slot >= ch->bound_import_count)
+                if (slot >= ch->bound_imports.size())
                     return Fast_sync_status::Retry;
                 auto const &b = ch->bound_imports[slot];
                 auto *ref = device.objects.reference(b.handle);

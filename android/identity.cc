@@ -12,6 +12,24 @@ struct Pending_launch {
     bool gid_set;
 };
 std::optional<Pending_launch> pending;
+
+long allocate_id(Id_kind kind)
+{
+    unsigned id;
+    auto issuer = L4Re::Env::env()->get_cap<Launcher>("launcher");
+    long result = issuer->allocate_id(kind, id);
+    if (result < 0) return result;
+    return id;
+}
+
+void retire_id(uint32_t id)
+{
+    auto issuer = L4Re::Env::env()->get_cap<Launcher>("launcher");
+    if (long error = issuer->retire_id(id))
+        fail("Cannot retire launcher ID", error);
+}
+
+constexpr Id_provider launcher_ids{allocate_id, retire_id};
 }
 
 std::optional<unsigned> assigned_uid(Process_state const &process)
@@ -24,6 +42,9 @@ void configure_identity(Thread_state &thread, bool child)
 {
     auto issuer = L4Re::Env::env()->get_cap<Launcher>("launcher");
     if (!issuer.is_valid()) return;
+    // Spawner が親子それぞれに専用の launcher gate を渡す系統だけで使用する。
+    if (child || L4Re::Env::env()->get_cap<Spawner>("zygote_spawn").is_valid())
+        android_setup().ids = &launcher_ids;
     auto &process = *thread.process;
     if (child) {
         unsigned uid = android_setup().settings >> Uid_shift;
@@ -33,7 +54,7 @@ void configure_identity(Thread_state &thread, bool child)
     unsigned uid;
     if (issuer->self(process.pid, uid) < 0) fail("Cannot obtain launch identity");
     thread.tid = process.pid;
-    process.parent_pid = process.pid == 1 ? 0 : 1;
+    process.external_parent_pid = process.pid == 1 ? 0 : 1;
     process.identity.uid = process.identity.gid = {uid, uid, uid};
 }
 

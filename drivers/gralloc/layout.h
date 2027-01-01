@@ -49,7 +49,8 @@ struct __attribute__((packed)) Layout {
   bool gpu() const { return usage & 0x1b00; }
   bool valid() const
   {
-    if (width <= 0 || width > 4096 || height <= 0 || height > 4096)
+    if (width <= 0 || unsigned(width) > Gpu_ipc::Max_dimension ||
+        height <= 0 || unsigned(height) > Gpu_ipc::Max_dimension)
       return false;
     if (format != Rgba8888 && format != Rgbx8888)
       return false;

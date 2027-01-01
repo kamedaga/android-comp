@@ -209,9 +209,7 @@ void initialize_properties(File_namespace &files)
         return;
     }
     writer = std::make_unique<Local_dataspace>();
-    auto task = env->task();
-    if (!writer->cap.is_valid()
-        || l4_error(task->map(task, source.fpage(L4_CAP_FPAGE_RW), writer->cap.get().snd_base())) < 0
+    if (writer->copy_cap(source, L4_CAP_FPAGE_RW) < 0
         || writer->attach(sizeof(Area), L4Re::Rm::F::RW) < 0)
         fail("Cannot initialize property area");
     auto area = reinterpret_cast<Area *>(writer->data);

@@ -401,10 +401,7 @@ long Binder_device::map(Thread_state &thread, Map_request request)
     long result = backing->create(size, space.memory);
     if (result < 0)
         return -ENOMEM;
-    if (!device.alias.cap.is_valid())
-        return -ENOMEM;
-    auto task = L4Re::Env::env()->task();
-    result = l4_error(task->map(task, backing->dataspace().fpage(L4_CAP_FPAGE_RW), device.alias.cap.get().snd_base()));
+    result = device.alias.copy_cap(backing->dataspace(), L4_CAP_FPAGE_RW);
     if (result >= 0)
         result = device.alias.attach(size, L4Re::Rm::F::RW);
     if (result < 0)

@@ -29,7 +29,7 @@ static void ref(int fd, uint32_t command, uint32_t handle)
     exchange(fd, &request, sizeof(request), NULL, 0);
 }
 
-enum { Registration_count = 64 };
+enum { Registration_count = 160 };
 static void get_objects(struct binder_transaction_data data, struct flat_binder_object objects[2], unsigned count)
 {
     require(data.data_size == count * sizeof(*objects) && data.offsets_size == count * sizeof(binder_size_t),
@@ -172,12 +172,14 @@ static int monitor(int fd)
     return epoll;
 }
 
+enum { Array_fds = 32 };
+
 // Binder で受け取った端点から SCM_RIGHTS で別の FD を返す。
 static void stream_rights(int socket_fd, bool send, int *files, size_t count)
 {
     char byte = send ? 'c' : 0;
     struct iovec v = {&byte, 1};
-    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(3 * sizeof(int))]; } control = {0};
+    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(Array_fds * sizeof(int))]; } control = {0};
     size_t size = count * sizeof(int);
     require(CMSG_SPACE(size) <= sizeof(control.bytes), "control buffer size");
     struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1,
@@ -199,7 +201,7 @@ static void stream_rights(int socket_fd, bool send, int *files, size_t count)
         require(fcntl(files[i], F_GETFD) == FD_CLOEXEC, "received file flags");
 }
 
-enum { Array_fds = 10 };
+
 struct Array_payload {
     struct binder_buffer_object parent;
     struct binder_fd_array_object array;
@@ -235,6 +237,10 @@ static void send_array(int fd, uint32_t handle, int file)
     int received, nested[3];
     stream_rights(sockets[0], false, &received, 1);
     require(!close(received), "close transferred file");
+    int many[Array_fds];
+    stream_rights(sockets[0], false, many, Array_fds);
+    for (unsigned i = 0; i < Array_fds; ++i)
+        require(!close(many[i]), "close long SCM_RIGHTS batch");
     stream_rights(sockets[0], false, nested, 3);
     char byte;
     require(pread(nested[0], &byte, 1, 0) == 1 && byte == 'a', "first memfd");
@@ -269,6 +275,10 @@ static void receive_array(int fd, struct binder_transaction_data request, struct
     require(read(fds[0], &byte, 1) == 1 && byte == 'a'
             && read(fds[1], &byte, 1) == 1 && byte == 'b', "stream aliases preserve unread bytes");
     stream_rights(fds[0], true, &fds[2], 1);
+    int many[Array_fds];
+    for (unsigned i = 0; i < Array_fds; ++i)
+        many[i] = fds[2];
+    stream_rights(fds[0], true, many, Array_fds);
     int nested[2];
     require(!socketpair(AF_UNIX, SOCK_STREAM, 0, nested), "nested stream pair");
     // WebView の合成処理と同じ組合せ。38 個の cap は 1 回の IPC に収まらない。
@@ -394,7 +404,7 @@ static void owner(int fd)
     };
     struct Notices notices = {0};
     struct binder_transaction_data response;
-    // 64 strong references span multiple IPCs and exceed 128 total capabilities.
+    // Cross the old 128-object limit and exercise multiple capability batches.
     struct flat_binder_object registration[Registration_count];
     binder_size_t offsets[Registration_count];
     for (unsigned i = 0; i < Registration_count; ++i) {

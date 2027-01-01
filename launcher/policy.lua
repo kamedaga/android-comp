@@ -79,7 +79,7 @@ function policy.zygote(caps, owner, kernel_mib, system, apps)
   caps.zygote_spawn = spawn:m("rs")
   -- TIDs are shared only by this Zygote family. Only system_server may
   -- publish cross-process scheduling requests.
-  local profiles = L4.Env.user_factory:create(L4.Proto.Dataspace, 896 * 1024)
+  local profiles = L4.Env.user_factory:create(L4.Proto.Dataspace, 256 * 1024 * 1024 + 8192)
   local writer = shared(caps)
   if caps.network then writer.network = caps.network:m("r") end
   if caps.net_sockets then writer.net_sockets = caps.net_sockets:m("rs") end

@@ -219,7 +219,7 @@ struct Session final : L4::Epiface_t<Session, Channel> {
 
     int open(pf2fs::PathView path, Request const &in, Reply &out, Access grant = Access::Package)
     {
-        if (handles.size() >= 32768) return -EMFILE;
+        if (handles.size() == UINT32_MAX) return -EMFILE;
         auto &fs = volume.fs;
         auto file = fs.lookup(path);
         if (in.flags & Create) {
@@ -424,7 +424,7 @@ struct Session final : L4::Epiface_t<Session, Channel> {
         if (it == handles.end()) return -EBADF;
         auto &handle = it->second;
         if (!(handle.opened->access & Read) || (flags & Write && !(handle.opened->access & Write))) return -EACCES;
-        if (!size || size > 64 * 1024 * 1024 || offset > uint64_t(INT64_MAX) - size ||
+        if (!size || size > Region_bytes || offset > uint64_t(INT64_MAX) - size ||
             (size | offset) % pf2fs::block_size || !handle.opened->file.stat().is_regular()) return -EINVAL;
         auto &bucket = volume.bucket(handle.opened->ino);
         std::lock_guard lock(bucket.mutex);
@@ -590,9 +590,9 @@ struct Session final : L4::Epiface_t<Session, Channel> {
 struct Workers {
     Volume volume;
     unsigned count;
-    std::array<L4::Cap<void>, Max_channels> gates;
+    std::vector<L4::Cap<void>> gates;
     std::latch ready;
-    Workers(Filesystem &fs, unsigned n) : volume{fs, {}, {}}, count(n), ready(n) {}
+    Workers(Filesystem &fs, unsigned n) : volume{fs, {}, {}}, count(n), gates(n), ready(n) {}
 };
 
 struct Worker final : L4::Epiface_t<Worker, Factory> {
@@ -606,6 +606,12 @@ struct Worker final : L4::Epiface_t<Worker, Factory> {
     explicit Worker(Workers &pool)
         : pool(pool), server(L4::Cap<L4::Thread>(pthread_l4_cap(pthread_self())),
                              L4Re::Env::env()->factory()) {}
+
+    l4_ret_t op_worker_count(Factory::Rights, unsigned &count)
+    {
+        count = pool.count;
+        return 0;
+    }
 
     l4_ret_t op_worker(Factory::Rights, unsigned index, Snd_fpage &out)
     {
@@ -662,7 +668,6 @@ struct Worker final : L4::Epiface_t<Worker, Factory> {
                  L4::Cap<void> source, Snd_fpage &out)
     {
         collect(views);
-        if (views.size() >= 1024) return -EMFILE;
         auto &view = views.emplace_back(*this, std::move(file), std::move(region));
         long error = publish(view, out);
         if (error) views.pop_back();
@@ -676,7 +681,6 @@ struct Worker final : L4::Epiface_t<Worker, Factory> {
         collect(tokens);
         collect(views);
         collect(sessions);
-        if (sessions.size() >= 1024) return -EMFILE;
         auto &session = sessions.emplace_back(*this, pool.volume, scope);
         if (file) {
             session.file_only = true;
@@ -727,7 +731,6 @@ l4_ret_t Session::op_delegate(Channel::Rights, unsigned id, Snd_fpage &out)
     auto it = handles.find(id);
     if (it == handles.end()) return -EBADF;
     worker.collect(worker.tokens);
-    if (worker.tokens.size() >= 1024) return -EMFILE;
     auto &token = worker.tokens.emplace_back(worker, it->second.opened);
     long error = worker.publish(token, out);
     if (error) worker.tokens.pop_back();
@@ -757,7 +760,7 @@ l4_ret_t Token::op_acquire(File_token::Rights, unsigned pid, Reply &reply, Snd_f
     pool.ready.arrive_and_wait();
     if (!index) {
         pool.gates[0] = L4Re::chkcap(worker.server.registry()->register_obj(&worker, "f2fs"));
-        printf("f2fs-storage ready: CPUs=%u recovered=%zu\n", fs::CpuCount(),
+        printf("f2fs-storage ready: CPUs=%u recovered=%zu\n", pool.count,
                pool.volume.fs.recovered_inodes());
     }
     worker.server.loop();
@@ -766,7 +769,7 @@ l4_ret_t Token::op_acquire(File_token::Rights, unsigned pid, Reply &reply, Snd_f
 
 [[noreturn]] void serve_storage(Filesystem &fs)
 {
-    Workers pool(fs, std::min(fs::CpuCount(), Max_channels));
+    Workers pool(fs, fs::CpuCount());
     std::thread(&Volume::writeback, &pool.volume).detach();
     for (unsigned i = 1; i < pool.count; ++i)
         std::thread(run, std::ref(pool), i).detach();

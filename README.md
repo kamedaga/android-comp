@@ -70,6 +70,48 @@ Boot image、SystemServer、起動用アプリのコンパイル結果と、残�
 `ANDROID_ART_IMAGE=0` で無効化できる。`ANDROID_ART_IMAGE=1` を指定すると未生成・期限切れの場合に起動を中止する。
 追加した APK や事前生成物と一致しない DEX は Android 側で検証する。
 
+Zygote の PID と TID
+---------------------
+Zygote とその子孫では、Launcher が PID と TID を共通の番号空間から発行する。
+起動時の固定 PID 用に 1〜127 を空け、128 以上の登録済み固定 PID も飛ばす。
+Launcher と capcomp は同じ [巡回式の採番処理](capcomp/include/id_allocator.h) を使う。まず 32768 未満の空き番号を探し、すべて使用中なら範囲を広げる。最大番号は 4194303。
+
+新しい L4 Task の PID は親の Launcher 窓口で予約し、対応する `spawn` で一度だけ子に移す。
+同じ Task 内で作ったプロセスとスレッドの番号もその Task の窓口で管理する。スレッドは終了時、子プロセスは回収時に番号を返す。
+Linux の親子関係と終了状態は親の `Child_task` に保持する。
+Zygote を経由せず通常の Linux の `fork` を使うサービスは、起点 Task の `Process_index` から採番する。
+プロセスグループとセッションは起点 Task の [Job_control](capcomp/linux/syscalls/job_control.cc) が管理する。Android では Linux シェル用の `linux_tty` を渡さないため、端末の入力キューや termios は作成されない。
+
+プロセス情報と Task Profiles
+------------------------------
+Zygote が公開する読み取り専用の [プロセス情報](capcomp/linux/syscalls/process_snapshot.h) を `/proc` から参照できる。[Task Profiles](android/task_profiles.cc) は `published_process` を呼び、指定した PID・TID に対応する [Process_view](capcomp/include/process_ids.h) を一件ずつ取得する。アプリの `setresgid` と `setresuid` が成功すると、他の Task が開く `/proc/<pid>/status` でも変更後の値が読める。
+
+system_server は優先度や cgroup を変更する前に、対象の PID・TID と所属プロセスの生存状態を確認する。`tasks` と優先度変更は指定したスレッドに、`cgroup.procs` は TID を指定した場合も所属プロセス全体に適用する。Zygote 自身、未発行の番号、終了したプロセスやスレッドはリモート操作の対象外となる。設定の書き込みには Launcher が system_server に渡す `profile_writer` が必要になる。
+
+プロファイル表は ID ごとの設定と発行世代を保持する。設定対象が増えると使用するページだけを確保する。読み手は現在の発行世代と一致する設定だけを反映するため、同じ PID・TID を後から取得しても以前の優先度や cgroup 設定を引き継がない。
+
+共有オブジェクトの回収
+-----------------------
+Android 起動時の `RLIMIT_NOFILE` のソフト制限は 32,768。Binder はハンドル、オブジェクト、チャネルを使用時に確保する。転送するオブジェクトと FD の数は 1 MiB 以内の parcel の内容に応じて決まる。
+
+Zygote が生成した L4 Task の停止時には、capcomp がその子へ継承した端点と待機表だけを回収する。Binder の parcel とチャネル経由で受け取る FD の寿命は各オブジェクトが管理する。独立した Task 間でも、受信した pipe の参照は pipe 自身が発行する番号で識別する。詳細は [capcomp の共有オブジェクトの寿命](capcomp/README.md#共有オブジェクトの寿命) を参照。
+
+Zygote 配下のシグナル配送
+---------------------------
+Launcher は最初の system_server 用プロファイルに限って `Spawn_reply::signal_manager` を設定する。Zygote はこの応答に従って、プロセスごとに [capcomp のシグナル配送用 gate](capcomp/linux/syscalls/signal_route.cc) を渡す。system_server は同じプロセスファミリー内の全プロセスに送信できる。この管理権限は通常の fork には継承されない。
+
+アプリごとの配送範囲は spawn 時に分かれる。アプリからは自分、通常の Linux の fork などで同じ範囲を継承したプロセス、自分で生成した直接の子に送信できる。起動時に Launcher が指定した UID を送信元として使い、`setresuid` の前後で権限は変わらない。同じ UID の別アプリや system_server に対する権限は付かない。シグナル 0 の照会やグループ宛ての送信にも同じ制限がかかる。
+
+Virtio ドライバ
+----------------
+GPU、ネットワーク、[ストレージ](storage/README.md) は [split virtqueue](drivers/split_ring.h) の配置を共有する。
+各ドライバはデバイスが提示したキュー長を読み、記述子や転送領域を確保する。
+virtio-net の受信・送信キューは個別の長さを持ち、フレーム用の領域は MTU に合わせる。
+
+[GPU サーバー](drivers/gpu/server.cc) はセッション内の GEM ハンドルとデバイス全体の VirGL リソース ID を対応付ける。
+DMA プールは必要に応じて 32 MiB 単位で追加する。共有画像の取り込みには画像ごとの gate が必要で、
+全画像の RGBA データに対する予算は 512 MiB。最後の参照がなくなった画像は表示中のものを除いて再利用できる。
+
 ネットワーク
 -------------
 `android-network` は virtio-net と [Fuchxia の Netstack3](https://github.com/metaphorics/fuchsia-standalone) を同じ L4Re Task で実行する。
@@ -90,16 +132,16 @@ QEMU の user networking に接続し、Android の Ethernet サービスと Net
 * Android 互換層、Binder、ランチャーのテスト
 > $ make check
 
-* GPU のバッファ転送、マッピングの寿命と再利用（KVM、GTK の OpenGL 表示、DRM の開発用ヘッダーが必要）
+* GPU のバッファ転送、割当枠の枯渇と SIGKILL 後の再利用（KVM、GTK の OpenGL 表示、DRM の開発用ヘッダーが必要）
 > $ make check-gpu
 
-* ストレージのテスト
+* ストレージの読み書き、ロック所有者の異常終了とクラッシュ復旧
 > $ make check-storage
 
 * Netstack3 の仮想リンクと virtio-net 経由の TCP・UDP 通信
 > $ make check-netstack
 
-* Android の netbpfload、netd、経路設定、UID 制御と送受信カウンタ
+* Android の netbpfload、netd、BPF 配列の割当失敗と再確保、経路設定、UID 制御と送受信カウンタ
 > $ make check-network
 
 * Android System WebView の JavaScript 実行と HTTPS 読み込み（JDK、Android SDK Platform、Build Tools、zip が必要）

@@ -83,6 +83,10 @@ struct Commit_server : L4::Epiface_t<Commit_server, L4::Factory, Ned::Foreign_se
 struct Principal : L4::Epiface_t<Principal, Launcher, Ned::Foreign_server_object> {
     unsigned owner;
     Capcomp::Identity identity{};
+    // Task 用の予約は spawn で消費する。同じ Task 内の ID は終了まで保持する。
+    std::map<unsigned, Capcomp::Id_kind> ids;
+    l4_ret_t op_allocate_id(Launcher::Rights, Capcomp::Id_kind kind, unsigned &id);
+    l4_ret_t op_retire_id(Launcher::Rights, unsigned id);
     std::string group = "/";
     unsigned next_group_ref = 1;
     std::map<unsigned, std::string> socket_groups;

@@ -1,10 +1,56 @@
 #include "registry.h"
+#include "../capcomp/include/id_allocator.h"
+#include <cerrno>
 
 namespace Android_launcher {
 std::mutex registry_lock;
 std::map<unsigned, std::unique_ptr<Principal>> principals;
 unsigned next_owner = 1;
 static unsigned hw_manager;
+// boot/services.lua の固定 PID と、起動途中の動的な発行は並行する。
+static constexpr unsigned First_dynamic_id = 128;
+static Capcomp::Id_allocator dynamic_ids(First_dynamic_id);
+static std::set<unsigned> fixed_ids;
+
+static bool in_use(unsigned id)
+{
+    for (auto const &entry : principals)
+        if (entry.second->identity.pid == id || entry.second->ids.count(id)) return true;
+    return false;
+}
+
+static bool reserve_fixed_id(unsigned pid)
+{
+    std::lock_guard<std::mutex> guard(registry_lock);
+    if (in_use(pid)) return false;
+    fixed_ids.insert(pid);
+    return true;
+}
+
+l4_ret_t Principal::op_allocate_id(Launcher::Rights, Capcomp::Id_kind kind, unsigned &id)
+{
+    using Capcomp::Id_kind;
+    if (kind != Id_kind::Task && kind != Id_kind::Process && kind != Id_kind::Thread)
+        return -L4_EINVAL;
+    std::lock_guard<std::mutex> guard(registry_lock);
+    if (!parent && !spawner) return -L4_EPERM;
+    long result = dynamic_ids.allocate([](unsigned pid) {
+        return fixed_ids.count(pid) || in_use(pid);
+    });
+    if (result < 0) return result;
+    id = result;
+    ids.emplace(id, kind);
+    return 0;
+}
+
+l4_ret_t Principal::op_retire_id(Launcher::Rights, unsigned id)
+{
+    std::lock_guard<std::mutex> guard(registry_lock);
+    // 子の初期 PID は Principal 自体が保持し、reap の際に破棄する。
+    // spawn に消費された予約の取り消しや重複通知も同じ結果になる。
+    ids.erase(id);
+    return 0;
+}
 
 l4_ret_t Principal::op_specialize(Launcher::Rights, unsigned group, unsigned id, Capcomp::App_name &name)
 {
@@ -80,12 +126,13 @@ int add_task(lua_State *l)
     auto endpoint = Lua::check_cap(l, 1)->cap<L4::Rcv_endpoint>();
     auto uid = luaL_checkinteger(l, 2);
     auto pid = luaL_checkinteger(l, 3);
-    if (uid < 0 || uid > UINT32_MAX || pid <= 0 || pid > INT32_MAX || !next_owner)
+    if (uid < 0 || uid > UINT32_MAX || pid <= 0 || pid >= Capcomp::Id_limit || !next_owner)
         return luaL_error(l, "Invalid launcher identity");
     size_t size;
     auto context = luaL_checklstring(l, 4, &size);
     if (!size || size >= sizeof(Capcomp::Identity::context) || memchr(context, 0, size))
         return luaL_error(l, "Invalid security context");
+    if (!reserve_fixed_id(pid)) return luaL_error(l, "Conflicting launcher PID");
     auto entry = std::make_unique<Principal>();
     entry->owner = next_owner++;
     entry->manages_groups = lua_isboolean(l, 5) && lua_toboolean(l, 5);

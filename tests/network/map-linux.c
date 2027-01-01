@@ -32,6 +32,32 @@ static int element(int fd, int cmd, uint32_t *key, void *value, unsigned flags)
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
+    if (!strcmp(argv[1], "init")) {
+        union bpf_attr create = {.map_type = BPF_MAP_TYPE_ARRAY, .key_size = 4,
+                                 .value_size = 4, .max_entries = 8193};
+        // The init guest receives 8 MiB. Two 5 MiB arrays cannot coexist.
+        union bpf_attr large = create;
+        large.max_entries = 5 * 1024 * 1024 / 8;
+        for (int round = 0; round < 3; ++round) {
+            int owner = syscall(SYS_bpf, BPF_MAP_CREATE, &large, sizeof(large));
+            CHECK(owner >= 0);
+            uint32_t last = large.max_entries - 1, written = 123, readback = 0;
+            CHECK(!element(owner, BPF_MAP_LOOKUP_ELEM, &last, &readback, 0) && !readback);
+            CHECK(!element(owner, BPF_MAP_UPDATE_ELEM, &last, &written, 0));
+            CHECK(syscall(SYS_bpf, BPF_MAP_CREATE, &large, sizeof(large)) < 0 && errno == ENOMEM);
+            CHECK(!element(owner, BPF_MAP_LOOKUP_ELEM, &last, &readback, 0) && readback == written);
+            CHECK(!close(owner));
+        }
+        int array = syscall(SYS_bpf, BPF_MAP_CREATE, &create, sizeof(create));
+        CHECK(array >= 0);
+        uint32_t key = 8192, value = 42;
+        CHECK(!element(array, BPF_MAP_UPDATE_ELEM, &key, &value, 0));
+        value = 0;
+        CHECK(!element(array, BPF_MAP_LOOKUP_ELEM, &key, &value, 0) && value == 42);
+        ++key;
+        CHECK(element(array, BPF_MAP_LOOKUP_ELEM, &key, &value, 0) < 0 && errno == ENOENT);
+        CHECK(!close(array));
+    }
     uint32_t app = 10123, other = 10124, first;
     uint8_t deny = 0, allow = 4, value;
     if (!strcmp(argv[1], "traffic")) {

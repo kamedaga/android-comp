@@ -22,46 +22,27 @@ constexpr unsigned header = sizeof(l4virtio_net_header_t);
 static_assert(header == 12);
 }
 
-struct Virtio_net::Ring {
-    struct Descriptor {
-        uint64_t address;
-        uint32_t length;
-        uint16_t flags, next;
-    };
-    struct Completion { uint32_t id, length; };
-    alignas(16) Descriptor desc[depth];
-    struct {
-        uint16_t flags, index, ids[depth], used_event;
-    } avail;
-    struct {
-        uint16_t flags, index;
-        Completion entries[depth];
-        uint16_t avail_event;
-    } used;
-    alignas(64) uint8_t buffers[depth][2048];
-};
-
 void Virtio_net::Queue::publish(unsigned id, unsigned size)
 {
     require(!pending[id] && count < depth, "descriptor reused while owned by device");
     pending[id] = true;
     ++count;
-    ring->desc[id].length = size;
-    ring->avail.ids[sent % depth] = id;
-    __atomic_store_n(&ring->avail.index, ++sent, __ATOMIC_RELEASE);
+    desc[id].length = size;
+    ids[sent % depth] = id;
+    __atomic_store_n(&avail->index, ++sent, __ATOMIC_RELEASE);
 }
 
 bool Virtio_net::Queue::take(unsigned &id, unsigned &size)
 {
-    auto used = __atomic_load_n(&ring->used.index, __ATOMIC_ACQUIRE);
-    if (seen == used)
+    auto completed = __atomic_load_n(&used->index, __ATOMIC_ACQUIRE);
+    if (seen == completed)
         return false;
-    require(uint16_t(used - seen) <= count, "invalid used index");
-    auto completion = ring->used.entries[seen++ % depth];
+    require(uint16_t(completed - seen) <= count, "invalid used index");
+    auto completion = entries[seen++ % depth];
     id = completion.id;
     size = completion.length;
     require(id < depth && pending[id], "unexpected completion");
-    require(size <= ring->desc[id].length, "invalid completion length");
+    require(size <= desc[id].length, "invalid completion length");
     pending[id] = false;
     --count;
     return true;
@@ -93,42 +74,57 @@ Virtio_net::Virtio_net(L4::Registry_iface *registry, L4::Epiface *handler)
         if (pci.low_features & mtu_bit)
             link_mtu = config->mtu;
     } while (generation != cfg->generation);
-    require(link_mtu >= 68 && link_mtu + 18 + header <= sizeof(Ring::buffers[0]), "unsupported MTU");
+    require(link_mtu >= 68, "unsupported MTU");
 
     dma = L4Re::chkcap(L4Re::Util::make_unique_cap<L4Re::Dma_space>());
     chksys(env->user_factory()->create(dma.get()), "create DMA space");
     chksys(bus->assign_dma_domain(pci.domain, L4VBUS_DMAD_BIND | L4VBUS_DMAD_L4RE_DMA_SPACE,
                                   dma.get()), "assign NIC DMA domain");
     memory = L4Re::chkcap(L4Re::Util::make_unique_cap<L4Re::Dataspace>());
-    l4_size_t size = l4_round_page(2 * sizeof(Ring));
-    chksys(env->mem_alloc()->alloc(size, memory.get(),
-           L4Re::Mem_alloc::Continuous | L4Re::Mem_alloc::Pinned), "allocate NIC rings");
+    for (unsigned i = 0; i < 2; ++i) {
+        cfg->select = i;
+        require(!cfg->enable, "queue already enabled");
+        (i ? tx : rx).layout(cfg->size);
+    }
+    for (;;) {
+        dma_bytes = 0;
+        for (auto q : {&rx, &tx}) {
+            q->offset = dma_bytes;
+            q->stride = (header + link_mtu + 18 + 63) & ~63U;
+            dma_bytes += l4_round_page(q->payload + q->depth * q->stride);
+        }
+        auto error = env->mem_alloc()->alloc(dma_bytes, memory.get(),
+                     L4Re::Mem_alloc::Continuous | L4Re::Mem_alloc::Pinned);
+        if (error >= 0) break;
+        if (rx.depth == 1 && tx.depth == 1) chksys(error, "allocate NIC rings");
+        for (auto q : {&rx, &tx})
+            if (q->depth > 1) q->layout(q->depth / 2);
+    }
+    l4_size_t size = dma_bytes;
     auto ds = L4::Ipc::make_cap_rw(memory.get());
     chksys(env->rm()->attach(&mapping, size, L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW, ds),
            "map NIC rings");
     chksys(dma->map(ds, 0, &size, L4Re::Dma_space::Attributes::None,
                    L4Re::Dma_space::Bidirectional, &base), "map NIC DMA");
-    require(size == l4_round_page(2 * sizeof(Ring)), "short DMA map");
+    require(size == dma_bytes, "short DMA map");
 
     for (unsigned index = 0; index < 2; ++index) {
         auto &q = index ? tx : rx;
-        q.ring = ::new (reinterpret_cast<void *>(mapping + index * sizeof(Ring))) Ring{};
-        auto addr = base + index * sizeof(Ring);
+        auto addr = base + q.offset;
         cfg->select = index;
-        require(cfg->size >= depth && !cfg->enable, "queue unavailable");
-        cfg->size = depth;
-        set_address(cfg->desc, addr + offsetof(Ring, desc));
-        set_address(cfg->driver, addr + offsetof(Ring, avail));
-        set_address(cfg->device, addr + offsetof(Ring, used));
+        q.bind(*cfg, mapping + q.offset, addr);
+        q.buffers = reinterpret_cast<uint8_t *>(mapping + q.offset + q.payload);
+        q.pending.resize(q.depth);
+        if (index) available.resize(q.depth);
         q.notify = pci.notification(cfg->notify_offset);
-        for (unsigned i = 0; i < depth; ++i) {
-            auto &d = q.ring->desc[i];
-            d.address = addr + offsetof(Ring, buffers) + i * sizeof(Ring::buffers[0]);
+        for (unsigned i = 0; i < q.depth; ++i) {
+            auto &d = q.desc[i];
+            d.address = addr + q.payload + i * q.stride;
             if (index)
                 available[free_count++] = i;
             else {
                 d.flags = 2; // VIRTQ_DESC_F_WRITE
-                q.publish(i, sizeof(Ring::buffers[0]));
+                q.publish(i, q.stride);
             }
         }
         cfg->enable = 1;
@@ -147,7 +143,7 @@ Virtio_net::~Virtio_net()
     while (cfg->status)
         l4_sleep(1);
     if (registry) registry->unregister_obj(handler, false);
-    dma->unmap(base, l4_round_page(2 * sizeof(Ring)), L4Re::Dma_space::Attributes::None,
+    dma->unmap(base, dma_bytes, L4Re::Dma_space::Attributes::None,
                L4Re::Dma_space::Bidirectional);
     L4Re::Env::env()->rm()->detach(mapping, nullptr, L4Re::Env::env()->task());
 }
@@ -161,11 +157,11 @@ void Virtio_net::receive(void *ctx, Receive consume)
 {
     unsigned id, length;
     auto before = rx.sent;
-    for (unsigned n = 0; n < depth && rx.take(id, length); ++n) {
-        auto &buf = rx.ring->buffers[id];
+    for (unsigned n = 0; n < rx.depth && rx.take(id, length); ++n) {
+        auto buf = rx.buffer(id);
         if (length >= header + 14 && length <= header + link_mtu + 18)
             consume(ctx, buf + header, length - header);
-        rx.publish(id, sizeof(buf));
+        rx.publish(id, rx.stride);
     }
     if (before != rx.sent) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -181,11 +177,11 @@ void Virtio_net::transmit(void *ctx, Transmit produce)
     auto before = tx.sent;
     while (free_count) {
         id = available[free_count - 1];
-        auto &buf = tx.ring->buffers[id];
-        size_t len = produce(ctx, buf + header, sizeof(buf) - header);
+        auto buf = tx.buffer(id);
+        size_t len = produce(ctx, buf + header, link_mtu + 18);
         if (!len)
             break;
-        require(len <= sizeof(buf) - header, "oversize frame");
+        require(len <= link_mtu + 18, "oversize frame");
         --free_count;
         std::memset(buf, 0, header);
         tx.publish(id, header + len);

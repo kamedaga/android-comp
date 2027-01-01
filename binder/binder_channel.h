@@ -76,14 +76,6 @@ struct Client_channel {
 };
 
 struct Server_channel {
-    static constexpr size_t Max_bound_nodes = 16;
-    static constexpr size_t Max_bound_imports = 16;
-    // チャネルごとの基本枠を保証し、追加枠だけをデバイス単位で共有する。
-    static constexpr size_t Base_fds = 8;
-    static constexpr size_t Extra_fds = 128;
-    static constexpr size_t Max_bound_fds = Base_fds + Extra_fds;
-    static_assert(Max_bound_fds <= 256); // 転送メタデータのslotは8ビット
-    static constexpr size_t Max_channels = 128;
     struct Bound_import {
         uint32_t handle = 0;
         uint64_t generation = 0;
@@ -111,10 +103,8 @@ struct Server_channel {
     uint32_t ring_cap = 0;
     bool ring_broken = false;
     bool needs_buffer = false;
-    uint64_t bound_nodes[Max_bound_nodes]{};
-    uint32_t bound_count = 0;
-    Bound_import bound_imports[Max_bound_imports]{};
-    uint32_t bound_import_count = 0;
+    std::vector<uint64_t> bound_nodes;
+    std::vector<Bound_import> bound_imports;
     std::vector<Bound_server_fd> bound_fds;
 };
 }

@@ -6,6 +6,7 @@
 #include <l4/sys/semaphore>
 #include <l4/sys/typeinfo_svr>
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
 
 using namespace Capcomp;
@@ -20,6 +21,40 @@ struct App {
 
 // 親の起動と子の資格情報確定には別々のgateを使う。
 struct Principal : L4::Epiface_t<Principal, Launcher> {
+    // 非連続な番号と最初の発行失敗で標準採番へのフォールバックを検出する。
+    unsigned process_requests = 0;
+    unsigned local_process = 0, pending_task = 0, worker = 0;
+    l4_ret_t op_allocate_id(Launcher::Rights, Id_kind kind, unsigned &id)
+    {
+        static unsigned next = 1000;
+        if (kind == Id_kind::Process) {
+            switch (++process_requests) {
+            case 1: return -EAGAIN;
+            case 2: id = 0; return 0;
+            case 3: id = Id_limit; return 0;
+            }
+            if (local_process) return -EBUSY;
+            local_process = next;
+        } else if (kind == Id_kind::Task) {
+            // 最初の fork は spawn 後に失敗する。親の取り消しを受けてから次を許可する。
+            if (child || pending_task) return -EBUSY;
+            pending_task = next;
+        } else if (kind == Id_kind::Thread) {
+            // F2FS の FD 受け渡し試験では親も同時に読み取りスレッドを作る。
+            if (worker) return -EBUSY;
+            worker = next;
+        } else return -EINVAL;
+        id = next;
+        next += 7;
+        return 0;
+    }
+    l4_ret_t op_retire_id(Launcher::Rights, unsigned id)
+    {
+        if (id == local_process) local_process = 0;
+        if (id == pending_task) pending_task = 0;
+        if (id == worker) worker = 0;
+        return 0;
+    }
     l4_ret_t op_self(Launcher::Rights, unsigned &pid, unsigned &uid)
     {
         if (child && !app.ready) return -L4_EPERM;
